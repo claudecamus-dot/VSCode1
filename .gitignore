@@ -33,3 +33,5 @@ app/dev-server.pid
 app/dev-server.out.log
 app/dev-server.err.log
 .claude/settings.json.avant-migration
+# guard_perimetres_actifs runtime registry, lock and temp files (story 19.50)
+.claude/orchestration/perimetres_actifs.json*

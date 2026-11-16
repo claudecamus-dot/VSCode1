@@ -33,6 +33,17 @@
             "statusMessage": "Implementation : user stories et criteres d'acceptance presents ?"
           }
         ]
+      },
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_dispatch_pretooluse.py\" guard_rapport_donnee.py guard_perimetres_actifs.py",
+            "timeout": 130,
+            "statusMessage": "Rapport-donnee, perimetres actifs..."
+          }
+        ]
       }
     ],
     "SessionStart": [
@@ -111,6 +122,17 @@
             "type": "command",
             "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/faucher_orphelins.py\" --limite-min 20",
             "timeout": 20
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/liberer_perimetres.py\"",
+            "timeout": 30
           }
         ]
       }
