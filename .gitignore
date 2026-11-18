@@ -35,3 +35,7 @@ app/dev-server.err.log
 .claude/settings.json.avant-migration
 # guard_perimetres_actifs runtime registry, lock and temp files (story 19.50)
 .claude/orchestration/perimetres_actifs.json*
+
+# GMAH runtime state (story 14.13; gravite state, as at the hub)
+.claude/supervision/captures_gardes.jsonl
+.claude/orchestration/gravite/
