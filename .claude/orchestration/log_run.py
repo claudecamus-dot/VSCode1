@@ -4,7 +4,7 @@
 # | garder : la signaler au hub, qui corrige le canon et re-synchronise.
 # | (Depuis le hub : « py .claude/dispositif/sync_dispositif.py » — ce script
 # |  n'est pas déployé, il n'existe pas dans ce dépôt.)
-# | Provenance canon : 4eb1f67f du 2026-11-02 — permet, au prochain sync, de dire si
+# | Provenance canon : 62d1e188 du 2026-12-12 — permet, au prochain sync, de dire si
 # | une différence vient d'une édition locale ou d'une avance du canon (voir
 # | `determiner_cause` dans sync_dispositif.py au hub).
 # +---------------------------------------------------------------------------
@@ -59,6 +59,36 @@ Quatre refus mecaniques (cf. `verifier_validation_utilisateur`) : champ absent ;
 2026-09-19). NON RETROACTIF : au `--solde`, un run
 qui ne porte pas le champ (les 194 d'avant le deploiement) n'est pas controle.
 
+CAUSE D'UN PARTIEL (analyse de debit du 2026-11-16, proposition #5 acceptee) :
+tout run ECRIT `partiel` -- a l'append ou par `--solde ... partiel` -- porte
+`cause_partiel` dans la liste FERMEE budget | charge | decision | dependance |
+test-rouge, posee UNIQUEMENT par `--cause-partiel <valeur>` (jamais dans le JSON).
+Absente ou hors liste = REFUS (code 1, journal intact) ; le drapeau sur un autre
+resultat aussi. Mesure a l'origine : 42 `partiel` sur les 200 derniers runs, notes
+muettes sur la cause -- impossible de dire quel goulot traiter. Un lot (`--lot`)
+s'ecrit `en-attente-validation` : la regle ne le touche qu'a son solde `partiel`.
+NON RETROACTIF : les lignes deja ecrites ne sont jamais relues ; au `--solde`
+d'une ligne dont le `ts` precede CAUSE_PARTIEL_DEPUIS (ou est absent/illisible),
+la cause reste facultative (validee si donnee). `--stats` ventile les `partiel`
+par cause, et compte a part « sans cause (anterieur) ».
+
+JOURNAL COMPLET (story 26.3, retro du 2026-11-26) : un run `playbook: dev-verifie`
+sans `tokens` (ni fourni ni joint) s'ecrit `tokens: null` + `cout_couverture`
+inconnu, avec avertissement (jamais refuse, promesse 19.1). Champs optionnels comptes par le
+scan : `deja_livre_etape0` (booleen) et `cout_revue_tokens` (entier >= 0 ou
+"non mesuré"). Les merges jamais journalises se rattrapent par
+`--rattrapage --depuis AAAA-MM-JJ [--ref main] [--depot .]` : une ligne
+`rattrapage: true` + `merge_sha` par merge absent, sans tokens (jamais inventes).
+Story 28.60 : `--solde` accepte un run dont `tokens` vaut EXACTEMENT "non mesuré" (ligne
+de fusion de livrer_lot quand la mesure manque) et le reecrit tel quel, jamais 0 ni une
+estimation ; toute variante (casse, accent, espace, NFD) garde le refus existant.
+
+REPRISE D'UN SOUS-AGENT (story 28.25, veille « sub-agents : reprise par SendMessage ») :
+deux champs OPTIONNELS du JSON du run, `agent_repris` (identifiant ou nom de l'agent
+repris, texte non vide) et `mode_reprise` (sendmessage | relance). Absents = valide.
+Mode hors liste, agent sans mode, ou `sendmessage` sans agent = REFUS (code 1, journal
+intact). Compte : `py scripts/tableau_amelioration.py --reprises` (hub).
+
 Solde d'un run ouvert ou en attente (constat superviseur 2026-07-23 : la boucle
 en-attente-validation ne se refermait jamais sans édition manuelle du journal) :
 
@@ -94,6 +124,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 
 # Windows : la console par défaut est cp1252 — un message avec tiret cadratin ou
 # un JSON accenté sur stdin passerait en mojibake (ou casserait un lecteur UTF-8).
@@ -124,6 +155,9 @@ RESULTATS_APPEND = ("en-cours",) + RESULTATS_SOLDE
 # un état inoffensif à côté d'un `resultat: succes`.
 ETATS_ETAPE = ("ok", "echec", "non-rendu")
 ETATS_ETAPE_FAUTIFS = ("echec", "non-rendu")
+# 2026-12-10 : etat admis SEULEMENT au solde `succes` (cf. `etapes_en_attente`) ; il ne
+# fait PAS partie de ETATS_ETAPE, donc l'append (et tout autre resultat) est inchange.
+ETAT_ETAPE_EN_ATTENTE = "en-attente"
 # Issue de la verification AVAL d'une etape (critere de veille n7) : optionnelle, stricte.
 VERIFICATIONS_AVAL = ("ok", "ko", "non-verifiee")
 
@@ -152,6 +186,24 @@ CHAMP_FORME_MOTIF = "forme_tache_motif"
 # honnetement, donc renseigne a `decomposable` par reflexe. La contrainte est
 # placee la ou elle coute quelque chose.
 FORME_A_JUSTIFIER = "decomposable"
+
+# Cause OBLIGATOIRE d'un run ecrit `partiel` (cf. docstring du module). Liste
+# fermee : une cause libre redeviendrait la note muette qu'elle remplace.
+CAUSES_PARTIEL = ("budget", "charge", "decision", "dependance", "test-rouge")
+CHAMP_CAUSE_PARTIEL = "cause_partiel"
+FLAG_CAUSE_PARTIEL = "--cause-partiel"
+# Non-retroactivite au solde : une ligne dont le `ts` precede cette date (ou n'en
+# porte pas de lisible) a ete ecrite avant la regle -- sa cause reste facultative.
+CAUSE_PARTIEL_DEPUIS = datetime.date(2026, 11, 16)
+SANS_CAUSE_ANTERIEUR = "sans cause (anterieur)"
+
+# Story 28.25 : reprise d'un sous-agent, champs OPTIONNELS du JSON du run (cf. docstring).
+# Vocabulaire FERME : la mesure (`scripts/tableau_amelioration.py`, qui en garde une copie
+# egalisee par un test) ne sait compter que ces deux modes.
+CHAMP_AGENT_REPRIS = "agent_repris"
+CHAMP_MODE_REPRISE = "mode_reprise"
+MODES_REPRISE = ("sendmessage", "relance")
+MODE_REPRISE_A_IDENTIFIER = "sendmessage"
 
 # --- « Solde sous revue » : capacité OPT-IN, ÉTEINTE PARTOUT par défaut ------
 # Mécanique reprise TELLE QUELLE de `.claude/hooks/warn_verif_before_commit.py`
@@ -278,7 +330,7 @@ def verifier_re_solde(run: dict, re_solder: bool) -> str | None:
             " - relance avec --re-solder si le re-soldage est un geste delibere")
 
 
-def solder(argv) -> int:
+def solder(argv, cause_partiel=None, cause_presente: bool = False) -> int:
     """--solde <prefixe-ts> <resultat> [note] — requalifie un run existant.
 
     Si le dépôt a activé `solde_revue_requise` (opt-in, cf. docstring du module),
@@ -406,7 +458,7 @@ def solder(argv) -> int:
     # la porte de derriere — le garde-fou du 2026-09-08 contourne d'une commande
     # (revue bmad-code-review, 2026-09-09). Controle sur une COPIE portant le resultat
     # vise, comme a l'append, et toujours avant toute mutation.
-    refus_etapes = verifier_etapes_du_plan({**run, "resultat": resultat})
+    refus_etapes = verifier_etapes_du_plan({**run, "resultat": resultat}, au_solde=True)
     if refus_etapes:
         print(refus_etapes)
         return 1
@@ -414,7 +466,9 @@ def solder(argv) -> int:
     if refus_forme:
         print(refus_forme)
         return 1
-    refus_gt = verifier_gabarit_topologie(run)
+    # Story 28.60 : `au_solde=True` admet `tokens` == NON_MESURE (la ligne de fusion que
+    # livrer_lot ecrit quand la mesure manque, story 28.7) ; la chaine reste telle quelle.
+    refus_gt = verifier_gabarit_topologie(run, au_solde=True)
     if refus_gt:
         print(refus_gt)
         return 1
@@ -444,8 +498,22 @@ def solder(argv) -> int:
     if refus_lot:
         print(refus_lot)
         return 1
+    refus_cause = verifier_cause_partiel(resultat, cause_partiel, cause_presente,
+                                         anterieur=ligne_anterieure_cause_partiel(run))
+    if refus_cause:
+        print(refus_cause)
+        return 1
+    if run.get(CHAMP_RATTRAPAGE) is True and resultat == "succes":
+        print(f"log_run --solde REFUS : ligne de {FLAG_RATTRAPAGE} (story 26.3) - reconstruite "
+              "depuis git log, elle ne porte aucune preuve de resultat : jamais 'succes'.")
+        return 1
     avant = run.get("resultat")
     run["resultat"] = resultat
+    if cause_presente:
+        run[CHAMP_CAUSE_PARTIEL] = cause_partiel
+    elif resultat != "partiel":
+        # Re-solde hors `partiel` : la cause d'un partiel anterieur ne vaut plus.
+        run.pop(CHAMP_CAUSE_PARTIEL, None)
     date = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
     # `or ""` et non `get("notes", "")` : le journal porte des runs a `"notes": null`,
     # dont le solde ecrivait litteralement « None | solde ... » (meme motif que le
@@ -454,6 +522,11 @@ def solder(argv) -> int:
     # Champ structure (2026-09-27) : lu en premier par `deja_solde`, le texte
     # ci-dessus reste pour les humains.
     entree = {"quand": date, "avant": avant, "resultat": resultat, "note": note}
+    # Etapes restees `en-attente` que ce solde `succes` referme (voir `etapes_en_attente`) :
+    # le plan garde son etat d'origine, la ligne de solde dit lesquelles on a clos.
+    en_attente = etapes_en_attente(run) if resultat == "succes" else []
+    if en_attente:
+        entree["etapes_en_attente"] = en_attente
     # Historique (2026-09-28) : `solde` (dict) ne garde que le DERNIER solde et
     # reste lu tel quel par les lecteurs existants ; `soldes` les empile tous,
     # chacun disant s'il a ete force par `--re-solder`. Une ligne ancienne qui
@@ -524,7 +597,7 @@ def journal_strict() -> bool:
 
 
 def verifier_topologie_obligatoire(run: dict) -> str | None:
-    """Refus si `topologie` est absente (append seulement, hors `--lot`, opt-in hub).
+    """Refus si `topologie` est absente (append, `--lot` compris, opt-in hub).
     Jamais appelee par `solder()` : une ligne ancienne sans topologie reste soldable."""
     if run.get("topologie") in TOPOLOGIES:
         return None
@@ -532,6 +605,142 @@ def verifier_topologie_obligatoire(run: dict) -> str | None:
             f"  Valeurs admises : {' | '.join(TOPOLOGIES)}.\n"
             "  Classique = agent-seul, comite = fan-out ; un worktree se dit par le champ "
             f"isolation ({' | '.join(ISOLATIONS)}).")
+
+
+# Story 30.1 (AC30.1.1) : vocabulaire FERME de l'agent d'une etape de plan, opt-in
+# journal_strict (hub seul, comme `topologie` en 19.1/19.2). Arbitrage story:30.1 du
+# 2026-12-04, option a : refus « log_run REFUS », pas de marquage `agent_inconnu`. Portee
+# tranchee le 2026-12-05 : vocabulaire elargi aux libelles mesures (skills et salles),
+# playbooks du kit non reecrits. `plan[].agent` se lit tel quel (aucune grammaire neuve).
+AGENT_SESSION_PRINCIPALE = "session-principale"
+AGENTS_INTEGRES = ("general-purpose", "Explore", "Plan", "claude-code-guide",
+                   "statusline-setup")
+AGENTS_LIBELLES_ELARGIS = ("utilisateur-produit", "pptx-verify")
+PREFIXES_AGENT_ELARGIS = ("skill ", "salle ", "sous-agent ")
+# Lot s-301g (arbitrage utilisateur story:30.1 du 2026-12-05) : les libelles que les
+# playbooks du hub et le journal reel ecrivent sont admis par FAMILLES, jamais par une
+# liste a la main. La session s'ecrit avec une espace, un tiret ou un souligne (formes
+# normalisees) ; « session », « main », « orchestrateur » seuls restent refuses (AC30.1.1).
+SESSION_FORMES = ("session principale", "session-principale", "session_principale")
+# `<nom admis> x<N>` : N copies paralleles, 2 a 999 (mesure : 14 etapes du journal reel).
+# Aucun int() sur le texte : un nombre de 5 000 chiffres ne leve pas (limite str->int).
+_RE_MULTIPLICATEUR = re.compile(r"(?P<base>.+?) x(?:[2-9]|[1-9][0-9]{1,2})")
+
+
+def _agents_dir() -> str:
+    """`<dossier de log_run.py>/../agents` (le `.claude/agents` du depot), ou le dossier
+    nomme par AGENT_ORCHESTRATION_AGENTS (tests)."""
+    return os.environ.get("AGENT_ORCHESTRATION_AGENTS") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "agents")
+
+
+def _normaliser_agent(libelle: str) -> str:
+    """casefold, accents retires (NFKD), espaces reduits : la comparaison, jamais l'ecrit."""
+    sans_accents = "".join(c for c in unicodedata.normalize("NFKD", libelle)
+                           if not unicodedata.combining(c))
+    return " ".join(sans_accents.casefold().split())
+
+
+def agents_connus() -> frozenset:
+    """Noms admis, normalises : `session-principale`, les sous-agents integres, les
+    libelles elargis et les fichiers `*.md` du dossier d'agents. Dossier absent ou
+    illisible : le vocabulaire integre seul (fail-open sur la liste, jamais sur le refus).
+    Seuls les FICHIERS reguliers comptent : un dossier `x.md` n'admet pas `x` (lot s-301f)."""
+    noms = {AGENT_SESSION_PRINCIPALE, *AGENTS_INTEGRES, *AGENTS_LIBELLES_ELARGIS}
+    dossier = _agents_dir()
+    try:
+        for nom in os.listdir(dossier):
+            if (nom.lower().endswith(".md") and len(nom) > 3
+                    and os.path.isfile(os.path.join(dossier, nom))):
+                noms.add(nom[:-3])
+    except OSError:
+        pass
+    return frozenset(_normaliser_agent(n) for n in noms)
+
+
+def _skills_dir() -> str:
+    """`<dossier de log_run.py>/../skills` (le `.claude/skills` du depot), ou le dossier
+    nomme par AGENT_ORCHESTRATION_SKILLS (tests). Meme resolution que `_agents_dir`."""
+    return os.environ.get("AGENT_ORCHESTRATION_SKILLS") or os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills")
+
+
+def skills_connues() -> frozenset:
+    """Noms normalises des DOSSIERS du dossier de skills (un fichier ne compte pas).
+    Dossier absent ou illisible : liste vide (fail-open sur la liste, jamais sur le refus)."""
+    dossier = _skills_dir()
+    try:
+        noms = [n for n in os.listdir(dossier) if os.path.isdir(os.path.join(dossier, n))]
+    except OSError:
+        return frozenset()
+    return frozenset(_normaliser_agent(n) for n in noms)
+
+
+def _salle_bien_formee(reste: str) -> bool:
+    """`salle <nom> (...)` : un nom non vide avant la parenthese ; une parenthese ouverte
+    se referme en fin de libelle (lot s-301f, voix 2 P3-3). `salle <nom>` seul passe."""
+    nom, ouvrante, _ = reste.partition("(")
+    return bool(nom.strip()) and (not ouvrante or reste.endswith(")"))
+
+
+def _nom_admis(norme: str, connus: frozenset, skills: frozenset) -> bool:
+    """Nom simple (agent connu, integre, dossier de skill, session) ou nom simple suivi
+    de ` x<N>` (lot s-301g)."""
+    def simple(nom: str) -> bool:
+        return nom in connus or nom in skills or nom in SESSION_FORMES
+    if simple(norme):
+        return True
+    multiple = _RE_MULTIPLICATEUR.fullmatch(norme)
+    return bool(multiple) and simple(multiple.group("base"))
+
+
+def _agent_admis(agent, connus: frozenset, skills: frozenset | None = None) -> bool:
+    """Familles admises : un nom admis (`_nom_admis`) ; `skill <nom>` ; `salle <nom> (...)`
+    et `sous-agent <nom> (...)` (regle de fermeture de `_salle_bien_formee`) ; un nom admis
+    suivi d'un qualificatif non vide entre parentheses fermant le libelle (lot s-301g)."""
+    if not isinstance(agent, str):
+        return False
+    if skills is None:
+        skills = skills_connues()
+    norme = _normaliser_agent(agent)
+    if _nom_admis(norme, connus, skills):
+        return True
+    for prefixe in PREFIXES_AGENT_ELARGIS:
+        reste = norme[len(prefixe):].strip()
+        if norme.startswith(prefixe) and reste:
+            return prefixe == "skill " or _salle_bien_formee(reste)
+    base, ouvrante, qualificatif = norme.partition("(")
+    return (bool(ouvrante) and _salle_bien_formee(norme)
+            and bool(qualificatif[:-1].strip()) and _nom_admis(base.strip(), connus, skills))
+
+
+def verifier_agents_du_plan(run: dict) -> str | None:
+    """Refus si une etape du plan porte un agent hors vocabulaire (append, `--lot`
+    compris, opt-in journal_strict). Jamais appelee par `solder()` : une ligne deja
+    ecrite reste soldable. Libelle vide, absent ou non texte : refuse."""
+    plan = run.get("plan")
+    if not isinstance(plan, list) or not plan:
+        return None
+    connus, skills = agents_connus(), skills_connues()
+    fautives = []
+    for rang, etape in enumerate(plan, start=1):
+        if not isinstance(etape, dict):
+            fautives.append(f"etape {rang} : etape non objet ({type(etape).__name__})")
+            continue
+        agent = etape.get("agent")
+        if not _agent_admis(agent, connus, skills):
+            fautives.append(f"etape {rang} ('{etape.get('etape', '')}') : agent {agent!r}")
+    if not fautives:
+        return None
+    admis = sorted(connus - {_normaliser_agent(AGENT_SESSION_PRINCIPALE)})
+    return ("log_run REFUS : agent d'etape hors vocabulaire (obligatoire sur ce depot, "
+            "journal_strict, story 30.1) -\n  " + "\n  ".join(fautives)
+            + "\n  Admis : la session (session principale | session-principale | "
+              f"session_principale) | un agent connu ({' | '.join(admis)}) | une skill du "
+              "depot (nom du dossier, nu ou skill <nom>) | salle <nom> (...) | "
+              "sous-agent <nom> (...) | <nom admis> (<qualificatif>) | <nom admis> x<N>.\n"
+              "  « session », « main » ou « orchestrateur » seuls restent refuses : "
+              "la session s'ecrit session principale.")
 # Lot 2 (2026-10-03) : entiers >= 0 stricts (pas de float, pas de bool, pas de null).
 CHAMPS_ENTIERS_STRICTS = ("branches_lancees", "duree_branche_max_s")
 # Liste blanche : un nom de fichier de prompts/ sans extension (fullmatch : pas de
@@ -601,19 +810,35 @@ def verifier_champs_salle_requis(run: dict) -> str | None:
     return None
 
 
-def verifier_gabarit_topologie(run: dict) -> str | None:
+def _refus_champ_entier_opt(champ: str, v, au_solde: bool = False) -> str | None:
+    """Refus d'un champ de CHAMPS_ENTIERS_OPT present : nombre fini >= 0 (bool exclu) ou null.
+
+    Story 28.60 : au `--solde` SEULEMENT, `tokens` peut valoir la chaine EXACTE NON_MESURE
+    (aucune variante : casse, accent, espace, forme NFD restent refusees avec le message
+    existant). Sans cela, la ligne de fusion de livrer_lot (« non mesuré » quand la mesure
+    manque) ne se soldait jamais. L'append n'est pas touche."""
+    if v is None or (au_solde and champ == "tokens" and v == NON_MESURE):
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+        return (f"log_run REFUS : {champ} invalide : {v!r}.\n"
+                "  Attendu : nombre fini >= 0 ou null - ou champ absent.")
+    return None
+
+
+def verifier_gabarit_topologie(run: dict, au_solde: bool = False) -> str | None:
     """Refus si un champ optionnel de l'optimiseur est present mais invalide.
 
     `gabarit` : nom de fichier de `prompts/*.md` sans extension, ou null.
     `topologie` : TOPOLOGIES. `bras` : BRAS. `tache_id` : chaine non vide.
-    `tokens`, `duree_s`, `budget_tokens` : nombre >= 0 (bool exclu), ou null.
+    `tokens`, `duree_s`, `budget_tokens` : nombre >= 0 (bool exclu), ou null ;
+    `au_solde=True` (appel de `solder`) admet aussi `tokens` == NON_MESURE (story 28.60).
     Champ ABSENT -> None : un run anterieur n'en porte aucun, et c'est valide.
     Les champs du lot 2 (salles / fan-out) sont verifies par `verifier_salle_voix`.
     """
     refus_lot2 = verifier_salle_voix(run)
     if refus_lot2:
         return refus_lot2
-    refus_instr = verifier_instrumentation(run)
+    refus_instr = verifier_instrumentation(run, au_solde=au_solde)
     if refus_instr:
         return refus_instr
     if "gabarit" in run:
@@ -648,6 +873,9 @@ def verifier_gabarit_topologie(run: dict) -> str | None:
             return (f"log_run REFUS : mode_salle invalide : {ms!r}.\n"
                     f"  Attendu : {' | '.join(MODES_SALLE)} - ou champ absent "
                     f"(alias legacy accepte : {', '.join(MODES_SALLE_LEGACY)}).")
+    if "cause_jointure" in run and run["cause_jointure"] not in CAUSES_JOINTURE:
+        return (f"log_run REFUS : cause_jointure invalide : {run['cause_jointure']!r}.\n"
+                f"  Attendu : {' | '.join(CAUSES_JOINTURE)} - ou champ absent.")
     if "tache_id" in run and not (isinstance(run["tache_id"], str)
                                   and run["tache_id"].strip()):
         return (f"log_run REFUS : tache_id invalide : {run['tache_id']!r}.\n"
@@ -655,13 +883,49 @@ def verifier_gabarit_topologie(run: dict) -> str | None:
                 "d'une paire) - ou champ absent.")
     for champ in CHAMPS_ENTIERS_OPT:
         if champ in run:
-            v = run[champ]
-            if v is not None and (isinstance(v, bool)
-                                  or not isinstance(v, (int, float))
-                                  or not math.isfinite(v) or v < 0):
-                return (f"log_run REFUS : {champ} invalide : {v!r}.\n"
-                        "  Attendu : nombre fini >= 0 ou null - ou champ absent.")
+            refus = _refus_champ_entier_opt(champ, run[champ], au_solde)
+            if refus:
+                return refus
+    return verifier_champs_cout_story(run)
+
+
+# --- Story 26.3 (retro 2026-11-26, reco 4) : cout d'une story deja livree, d'une revue ---
+# Deux champs OPTIONNELS (absent = valide, non retroactif) que le scan compte.
+CHAMP_DEJA_LIVRE = "deja_livre_etape0"     # booleen : l'etape 0 a trouve la story deja livree
+CHAMP_COUT_REVUE = "cout_revue_tokens"     # entier >= 0, ou la chaine exacte NON_MESURE
+NON_MESURE = "non mesuré"
+# Un run de ce playbook se journalise AVEC `tokens` (fourni ou joint depuis usage.jsonl) ;
+# seule une ligne de rattrapage (`--rattrapage`, tokens jamais inventes) y echappe.
+PLAYBOOK_TOKENS_REQUIS = "dev-verifie"
+CHAMP_RATTRAPAGE = "rattrapage"
+# Tokens (2026-12-08) : champ OPTIONNEL `cause_jointure`, ecrit SEULEMENT quand `tokens` vaut
+# null a l'ecriture (jamais sur un run mesure). Vocabulaire ferme ; ancien run sans le champ = valide.
+CAUSES_JOINTURE = ("identifiant-absent", "fenetre-epuisee", "non-requis")
+# Avertissement (sans refus, valeur conservee) au-dessus de ce total d'une seule session.
+TOKENS_SEUIL_AVERTISSEMENT = 100_000_000
+MESSAGE_TOKENS_ELEVES = ("tokens superieur a 100 M : total d'une seule session, "
+                         "voir docs/tokens-semantique.md")
+
+
+def verifier_champs_cout_story(run: dict) -> str | None:
+    if CHAMP_DEJA_LIVRE in run and not isinstance(run[CHAMP_DEJA_LIVRE], bool):
+        return (f"log_run REFUS : {CHAMP_DEJA_LIVRE} invalide : {run[CHAMP_DEJA_LIVRE]!r}.\n"
+                "  Attendu : true | false - ou champ absent.")
+    if CHAMP_COUT_REVUE in run:
+        v = run[CHAMP_COUT_REVUE]
+        if v != NON_MESURE and not _entier_positif(v):
+            return (f"log_run REFUS : {CHAMP_COUT_REVUE} invalide : {v!r}.\n"
+                    f"  Attendu : entier >= 0 ou \"{NON_MESURE}\" - ou champ absent.")
     return None
+
+
+def marquer_tokens_inconnus(run: dict, jointure) -> None:
+    """AC26.3.2 (decision utilisateur apres revue T2) : un run `dev-verifie` sans `tokens`
+    n'est JAMAIS refuse (promesse de la story 19.1) ; il s'ecrit avec la convention existante
+    du cout inconnu (`tokens: null`, `cout_couverture` inconnu/partiel, avertissement stderr),
+    meme hors journal_strict. Appelee a l'append seulement."""
+    if run.get("playbook") == PLAYBOOK_TOKENS_REQUIS and run.get("tokens") is None:
+        completer_cout_inconnu(run, jointure)
 
 
 # --- Instrumentation phase 0 (2026-10-10) : relier un run a son cout et a son verdict ---
@@ -684,14 +948,19 @@ def nouveau_run_id() -> str:
 FAITS_INFIRMES_MAX = 10_000  # borne de saisie : au-dela, faute de frappe
 
 
-def verifier_instrumentation(run: dict) -> str | None:
-    """Refus si `run_id`, `verdict_aval`, `brief_version` ou `correlation_voix` sont
-    presents mais invalides. Champ ABSENT -> None (lignes anciennes inchangees)."""
+def verifier_instrumentation(run: dict, au_solde: bool = False) -> str | None:
+    """Refus si `run_id`, `verdict_aval`, `brief_version`, `correlation_voix` ou `contrat_conforme`
+    sont presents mais invalides. Champ ABSENT -> None (lignes anciennes inchangees).
+    `au_solde=True` : `contrat_conforme` n'est PAS controle (story 29.5, R5) - le champ est refuse
+    a l'ECRITURE d'une ligne neuve ; une ligne deja ecrite ne devient jamais insoldable."""
     if "run_id" in run and not (isinstance(run["run_id"], str)
                                 and _RE_RUN_ID.fullmatch(run["run_id"])):
         return (f"log_run REFUS : run_id invalide : {run['run_id']!r}.\n"
                 "  Attendu : 6 a 64 caracteres [A-Za-z0-9_.-] - ou champ absent "
                 "(genere a l'ecriture).")
+    if not au_solde and "contrat_conforme" in run and not isinstance(run["contrat_conforme"], bool):
+        return (f"log_run REFUS : contrat_conforme invalide : {run['contrat_conforme']!r}.\n"
+                "  Attendu : booleen (true/false) - ou champ absent (story 29.5).")
     if "faits_infirmes" in run:
         fi = run["faits_infirmes"]
         if not (_entier_positif(fi) and fi <= FAITS_INFIRMES_MAX):
@@ -805,8 +1074,30 @@ def _jointure_lignes(run: dict, maintenant=None, nb_lignes: int = 20):
     # queue d'usage.jsonl (400 dernieres lignes) : fin = `event: "subagent-stop"` ; outil = `tool`
     # SANS `event`. Le filtre est explicite sur ce champ : un type d'evenement futur inconnu
     # n'est pas une fin et ne force donc jamais `partiel`.
-    fins = [x for x in dedans if x.get("event") == EVENT_FIN_SOUS_AGENT]
+    fins = [x for x in dedans if x.get("event") == EVENT_FIN_SOUS_AGENT
+            and not _fin_parasite_sans_jetons(x)]
+    # Lot s1912 : un agent lance en arriere-plan peut laisser plusieurs fins ; seule la
+    # DERNIERE par `agent_id` compte (mesure 2026-11-16 : 62/65 `async_launched` recoivent une
+    # fin ulterieure avec `jetons`). Une fin sans `agent_id` reste comptee telle quelle.
+    derniere = {}
+    for i, x in enumerate(fins):
+        if isinstance(x.get("agent_id"), str) and x["agent_id"]:
+            derniere[x["agent_id"]] = i
+    fins = [x for i, x in enumerate(fins)
+            if not (isinstance(x.get("agent_id"), str) and x["agent_id"])
+            or derniere[x["agent_id"]] == i]
     return (fins, t0, t1) if fins else None
+
+
+def _fin_parasite_sans_jetons(x: dict) -> bool:
+    """Politique de mesure (arbitrage utilisateur 2026-11-16) : une fin SANS `jetons` dont
+    `agent_type` est une chaine vide (ou blanche) OU dont `source` vaut "arret-manuel" est
+    ignoree par la jointure (mesure : 17 + 2 fins de ce type sur 200 lignes, aucune n'a
+    d'autre fin chiffree). `agent_type` absent ou null n'est PAS vide : il annule encore."""
+    if _entier_positif(x.get("jetons")):
+        return False
+    at = x.get("agent_type")
+    return (isinstance(at, str) and not at.strip()) or x.get("source") == "arret-manuel"
 
 
 _A_CALCULER = object()   # sentinelle : `jointure` non fournie (None est une valeur : pas de jointure)
@@ -818,8 +1109,11 @@ def jointure_cout(run: dict, maintenant=None, nb_lignes: int = 20, jointure=_A_C
     Fiable = le run porte `session_id` ET `debut` (ISO) ; les `nb_lignes` dernieres
     lignes de usage.jsonl (jamais le fichier entier) remontent jusqu'au debut du run ;
     au moins une ligne de la meme session tombe dans [debut, maintenant] ; TOUTES les lignes de fin de sous-agent ont
-    `jetons` (somme = `tokens` ; les lignes d'evenement d'outil ne comptent pas) (un agent `async_launched` n'a pas de cout : somme partielle = valeur
-    fausse, donc rien). `duree_s` = maintenant - debut (duree murale). Jamais
+    `jetons` (somme = `tokens` ; les lignes d'evenement d'outil ne comptent pas ; une seule fin,
+    la derniere, par `agent_id`). Un agent lance en arriere-plan (`async_launched`) recoit bien
+    plus tard sa fin chiffree (mesure 2026-11-16 : 62/65). Une fin sans `jetons` dont
+    `agent_type` est vide ou `source` = "arret-manuel" est ignoree (`_fin_parasite_sans_jetons`) ;
+    toute autre fin sans `jetons` rend la somme partielle, donc fausse : rien. `duree_s` = maintenant - debut (duree murale). Jamais
     d'ecrasement d'une valeur fournie."""
     jl = _jointure_lignes(run, maintenant, nb_lignes) if jointure is _A_CALCULER else jointure
     if jl is None:
@@ -852,6 +1146,20 @@ def _cause_jointure_absente(run: dict) -> str:
                and x.get("event") == EVENT_FIN_SOUS_AGENT for x in lignes):
         return "aucune fin de sous-agent de la session depuis le debut"
     return "cause indeterminee"
+
+
+def cause_jointure_fermee(run: dict) -> str:
+    """Tokens (2026-12-08) : cause d'un `tokens` null, dans le vocabulaire ferme CAUSES_JOINTURE.
+    Identifiant (session_id, debut) absent -> "identifiant-absent" ; playbook ne requerant pas
+    `tokens` -> "non-requis" ; sinon "fenetre-epuisee" (identifiant present, rien dans la fenetre).
+    Pure : ne lit pas usage.jsonl. Limite du vocabulaire : une jointure trouvee mais dont une fin
+    n'a pas de `jetons` tombe aussi dans "fenetre-epuisee" (pas de categorie dediee)."""
+    sid, debut = run.get("session_id"), run.get("debut")
+    if not (isinstance(sid, str) and sid.strip() and isinstance(debut, str) and debut.strip()):
+        return "identifiant-absent"
+    if run.get("playbook") != PLAYBOOK_TOKENS_REQUIS:
+        return "non-requis"
+    return "fenetre-epuisee"
 
 
 def completer_cout_inconnu(run: dict, jointure) -> None:
@@ -972,8 +1280,9 @@ def run_id_existe(run_id: str, chemin=None) -> bool:
 
 # Concurrence de `--verdict` : verrou en creation exclusive + relecture de la taille avant
 # remplacement (un append fait entre lecture et remplacement serait perdu) + temporaire
-# unique par processus. Residu documente : un append qui tombe entre la relecture de la
-# taille et `os.replace` (fenetre de quelques microsecondes) n'est pas detecte.
+# unique par processus. Residu documente : un append HORS verrou (l'ajout normal le prend
+# depuis 19.57) qui tombe entre la relecture de la taille et `os.replace` (fenetre de
+# quelques microsecondes) n'est pas detecte.
 DELAI_VERROU_S = 10.0
 _AVANT_REMPLACEMENT = None   # crochet de test : appele juste avant la relecture de taille
 
@@ -1129,8 +1438,110 @@ def verifier_forme_tache(run: dict) -> str | None:
     return None
 
 
-def verifier_etapes_du_plan(run: dict) -> str | None:
+def verifier_reprise(run: dict) -> str | None:
+    """Story 28.25 : refus si les champs de reprise sont presents et mal formes, sinon None.
+
+    Les deux champs sont OPTIONNELS : absents, rien n'est dit (non retroactif). Presents :
+      - `mode_reprise` hors de MODES_REPRISE -> REFUS a tout resultat (la mesure ne sait
+        compter que ces deux valeurs ; omettre le champ ne perd aucune trace du run) ;
+      - `agent_repris` vide ou non texte -> REFUS ;
+      - `agent_repris` sans `mode_reprise` -> REFUS (un agent repris sans mode n'est pas
+        mesurable) ;
+      - `sendmessage` sans `agent_repris` -> REFUS (SendMessage vise un agent nomme ; une
+        relance demarre un agent NEUF, son mode seul reste une donnee).
+    """
+    a_agent, a_mode = CHAMP_AGENT_REPRIS in run, CHAMP_MODE_REPRISE in run
+    if not a_agent and not a_mode:
+        return None
+    attendu = f"  Attendu : '{CHAMP_MODE_REPRISE}': {' | '.join(MODES_REPRISE)} - ou les deux champs absents."
+    mode = run.get(CHAMP_MODE_REPRISE)
+    if a_mode and (not isinstance(mode, str) or mode not in MODES_REPRISE):
+        return f"log_run REFUS : {CHAMP_MODE_REPRISE} hors vocabulaire : {mode!r}.\n" + attendu
+    agent = run.get(CHAMP_AGENT_REPRIS)
+    if a_agent and not (isinstance(agent, str) and agent.strip()):
+        return (f"log_run REFUS : {CHAMP_AGENT_REPRIS} vide ou non texte : {agent!r} "
+                "(identifiant ou nom de l'agent repris).")
+    if not a_mode:
+        return (f"log_run REFUS : {CHAMP_AGENT_REPRIS} sans {CHAMP_MODE_REPRISE} (une reprise "
+                "sans mode n'est pas mesurable).\n" + attendu)
+    if mode == MODE_REPRISE_A_IDENTIFIER and not a_agent:
+        return (f"log_run REFUS : {CHAMP_MODE_REPRISE} '{MODE_REPRISE_A_IDENTIFIER}' sans "
+                f"{CHAMP_AGENT_REPRIS} (SendMessage vise un agent : donner son identifiant).")
+    return None
+
+
+def extraire_cause_partiel(argv):
+    """(argv sans le flag, valeur|None, present, erreur|None)."""
+    reste, val, present, i = [], None, False, 0
+    while i < len(argv):
+        if argv[i] == FLAG_CAUSE_PARTIEL:
+            if present:
+                return argv, None, True, f"log_run REFUS : {FLAG_CAUSE_PARTIEL} donne deux fois."
+            if i + 1 >= len(argv):
+                return argv, None, True, (f"log_run REFUS : {FLAG_CAUSE_PARTIEL} attend une "
+                                          f"valeur ({' | '.join(CAUSES_PARTIEL)}).")
+            val, present = argv[i + 1], True
+            i += 2
+            continue
+        reste.append(argv[i])
+        i += 1
+    return reste, val, present, None
+
+
+def ligne_anterieure_cause_partiel(run: dict) -> bool:
+    """True si le run a ete ecrit avant la regle (ts avant CAUSE_PARTIEL_DEPUIS,
+    absent ou illisible) : son solde `partiel` n'exige pas de cause."""
+    try:
+        quand = datetime.date.fromisoformat(str(run.get("ts") or "")[:10])
+    except ValueError:
+        return True
+    return quand < CAUSE_PARTIEL_DEPUIS
+
+
+def verifier_cause_partiel(resultat, cause, present: bool, anterieur: bool = False) -> str | None:
+    """Refus si la cause d'un `partiel` manque ou sort de la liste, ou si le drapeau
+    accompagne un autre resultat -- sinon None. `anterieur` (solde d'une ligne ecrite
+    avant la regle) rend la cause facultative, jamais une valeur hors liste valide."""
+    liste = " | ".join(CAUSES_PARTIEL)
+    if present and resultat != "partiel":
+        return (f"log_run REFUS : {FLAG_CAUSE_PARTIEL} n'accompagne qu'un resultat 'partiel' "
+                f"(resultat : {resultat!r}). Rien n'est ecrit.")
+    if present and cause not in CAUSES_PARTIEL:
+        return (f"log_run REFUS : {FLAG_CAUSE_PARTIEL} {cause!r} hors liste.\n"
+                f"  Valeurs : {liste}. Rien n'est ecrit.")
+    if resultat == "partiel" and not present and not anterieur:
+        return (f"log_run REFUS : un run 'partiel' exige {FLAG_CAUSE_PARTIEL} <valeur>.\n"
+                f"  Valeurs : {liste}. Rien n'est ecrit (analyse de debit 2026-11-16 : "
+                "un partiel sans cause ne dit pas quel goulot traiter).")
+    return None
+
+
+def etapes_en_attente(run: dict) -> list:
+    """Etapes du plan restees `en-attente` : `[{"rang", "etape", "agent"}, ...]`.
+
+    Lecture pure, sert au SOLDE `succes` (`verifier_etapes_du_plan(au_solde=True)` les
+    admet, `solder` les inscrit dans la ligne de solde). Toute etape, QUEL QUE SOIT
+    son agent : le solde est la validation de l'utilisateur sur le run entier, elle
+    referme chaque etape encore en attente - y compris celles de `orchestrateur`
+    (« copie du zip du kit : destination a confirmer », run 2026-12-04T17:54:09, que
+    l'etat hors vocabulaire rendait insoldable pour toujours, le journal ne
+    s'editant pas a la main, R5). Comparaison EXACTE : « en-attente » seul."""
+    trouvees = []
+    for rang, etape in enumerate(run.get("plan") or [], start=1):
+        if (isinstance(etape, dict) and isinstance(etape.get("etat"), str)
+                and etape["etat"] == ETAT_ETAPE_EN_ATTENTE):
+            trouvees.append({"rang": rang, "etape": etape.get("etape", ""),
+                             "agent": etape.get("agent", "")})
+    return trouvees
+
+
+def verifier_etapes_du_plan(run: dict, au_solde: bool = False) -> str | None:
     """Refus si le plan contredit le `resultat` — sinon None.
+
+    `au_solde=True` (appele par `solder` seulement) : si `resultat` vaut `succes`, un
+    `etat` `en-attente` n'est plus « hors vocabulaire » (cf. `etapes_en_attente`).
+    Tout autre etat inconnu, `echec` et `non-rendu` restent refuses ; a l'append
+    (`au_solde=False`) et pour tout autre resultat, rien ne change.
 
     Veille « OrchestraBench » (arXiv:2608.05263), adoptée le 2026-09-08 : les
     orchestrateurs évalués diluent l'échec d'un sous-agent dans une synthèse lissée,
@@ -1161,6 +1572,9 @@ def verifier_etapes_du_plan(run: dict) -> str | None:
             continue
         etat = etape.get("etat")
         libelle = f"etape {rang} ('{etape.get('etape', '')}', agent '{etape.get('agent', '')}')"
+        if (au_solde and run.get("resultat") == "succes"
+                and isinstance(etat, str) and etat == ETAT_ETAPE_EN_ATTENTE):
+            continue
         if etat not in ETATS_ETAPE:
             inconnues.append(f"{libelle} : etat {etat!r}")
         elif etat in ETATS_ETAPE_FAUTIFS:
@@ -1582,6 +1996,34 @@ def stats(champ: str = "resultat", depot: str | None = None, chemin: str | None 
     return compteur, total, retenus, illisibles
 
 
+def partiels_par_cause(depot: str | None = None, chemin: str | None = None) -> dict:
+    """{cause: n} des runs `partiel` (streaming, meme filtre --depot que `stats`).
+    Cause absente -> SANS_CAUSE_ANTERIEUR ; valeur hors liste -> « hors liste: <v> »."""
+    compteur = {}
+    with open(chemin or RUNS_PATH, encoding="utf-8") as fh:
+        for ligne in fh:
+            ligne = ligne.strip()
+            if not ligne:
+                continue
+            try:
+                run = json.loads(ligne)
+            except ValueError:
+                continue
+            if not isinstance(run, dict) or run.get("resultat") != "partiel":
+                continue
+            if depot and depot.lower() not in _texte_du_run(run):
+                continue
+            cause = run.get(CHAMP_CAUSE_PARTIEL)
+            if cause is None:
+                cle = SANS_CAUSE_ANTERIEUR
+            elif cause in CAUSES_PARTIEL:
+                cle = cause
+            else:
+                cle = f"hors liste: {cause!r}"
+            compteur[cle] = compteur.get(cle, 0) + 1
+    return compteur
+
+
 def ratio_faits_infirmes(chemin: str | None = None, jours: int = 30) -> dict:
     """Story 19.3 : infirmes / succes sur `jours` jours, en LIGNES (streaming).
 
@@ -1673,6 +2115,18 @@ def imprimer_stats(argv) -> int:
         print(f"  {n:5d}  {valeur}")
     if not compteur:
         print("  (aucun run retenu)")
+    if champ == "resultat" and compteur.get("partiel"):
+        try:
+            causes = partiels_par_cause(depot)
+        except OSError as exc:
+            print(f"log_run --stats : causes illisibles ({exc})")
+            return 1
+        print(f"  partiel par cause ({' | '.join(CAUSES_PARTIEL)}) :")
+        for cause in CAUSES_PARTIEL:
+            print(f"  {causes.pop(cause, 0):5d}  {cause}")
+        print(f"  {causes.pop(SANS_CAUSE_ANTERIEUR, 0):5d}  {SANS_CAUSE_ANTERIEUR}")
+        for cle, n in sorted(causes.items()):
+            print(f"  {n:5d}  {cle}")
     if champ == "faits_infirmes":
         try:
             q = ratio_faits_infirmes(None, jours)
@@ -1758,242 +2212,219 @@ def lister(argv) -> int:
     return 0
 
 
-# --- Candidats et choix (GMAH, comparateur fantome) ---------------------------
-# Deux champs OPTIONNELS du run, poses par flags : `--candidats-json '<liste>'` et
-# `--choix NOM`. Tout-ou-rien ; invalide = refus, RIEN n'est ecrit ; absents =
-# comportement strictement inchange. Validation STRUCTURELLE : le canon ne peut pas
-# importer `gravite.py` (absent de certains projets) ; les noms de champs copient
-# `gravite.score` (un test les egalise avec la source quand elle est presente).
+# --- Candidats, choix et trace de decision (stories 8.10, 14.18) ---------------
+# Validateurs purs deplaces dans le fichier frere `log_run_candidats.py` (story
+# 26.6, decoupage sans changement de comportement). Charge PAR CHEMIN depuis le
+# dossier de CE fichier (canon ou copie generee) ; chaque nom est re-exporte ici.
+# FAIL-OPEN (revue T2 story 26.6) : frere absent ou illisible = log_run fonctionne ;
+# seuls --candidats-json / --choix / --trace-decision / --contexte-json refusent.
+# Les flags et les modes exclusifs restent ICI : le dispatcher en a besoin sans frere.
 FLAG_CANDIDATS = "--candidats-json"
 FLAG_CHOIX = "--choix"
-CANDIDATS_MAX = 20
-CANDIDATS_OCTETS_MAX = 4096
-_CHAMPS_SCORE = ("priorite", "fit", "preuve", "reuse", "distance",
-                 "cout", "tokens", "latence", "charge", "risque", "contexte")
-_CHAMPS_TEXTE = ("modele", "perimetre")
-_MODES_EXCLUSIFS = ("--solde", "--verdict", "--stats", "--lister", "--dette-oracle")
-
-
-def verifier_candidats_choix(brut, choix):
-    """(liste_validee, None) ou (None, message de refus)."""
-    if brut is None or choix is None:
-        return None, (f"log_run REFUS : {FLAG_CANDIDATS} et {FLAG_CHOIX} vont ensemble "
-                      "(les deux ou aucun).")
-    if len(brut.encode("utf-8", "replace")) > CANDIDATS_OCTETS_MAX:
-        return None, f"log_run REFUS : candidats > {CANDIDATS_OCTETS_MAX} octets."
-    try:
-        cands = json.loads(brut)
-    except ValueError as exc:
-        return None, f"log_run REFUS : candidats : JSON invalide ({exc})."
-    if not isinstance(cands, list) or not cands:
-        return None, "log_run REFUS : candidats : une liste non vide est attendue."
-    if len(cands) > CANDIDATS_MAX:
-        return None, f"log_run REFUS : candidats : {CANDIDATS_MAX} au maximum."
-    noms = []
-    permis = ("nom", "requiert_arbitrage") + _CHAMPS_TEXTE + _CHAMPS_SCORE
-    for i, c in enumerate(cands):
-        if not isinstance(c, dict):
-            return None, f"log_run REFUS : candidats[{i}] : un objet est attendu."
-        inconnus = sorted(set(c) - set(permis))
-        if inconnus:
-            return None, (f"log_run REFUS : candidats[{i}] : champ(s) inconnu(s) "
-                          f"{inconnus} (permis : {', '.join(permis)}).")
-        nom = c.get("nom")
-        if not isinstance(nom, str) or not nom.strip() or len(nom) > 64:
-            return None, f"log_run REFUS : candidats[{i}] : 'nom' = chaine non vide de 64 car. max."
-        if not nom.isprintable():
-            return None, f"log_run REFUS : candidats[{i}].nom : caractere non imprimable interdit."
-        if nom in noms:
-            return None, f"log_run REFUS : candidats : nom en double {nom!r}."
-        noms.append(nom)
-        for k in _CHAMPS_SCORE:
-            if k not in c:
-                continue
-            v = c[k]
-            # int d'abord : un entier JSON geant fait lever OverflowError a isfinite/float
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                bon = False
-            elif isinstance(v, int):
-                bon = 0 <= v <= 1
-            else:
-                bon = 0 <= v <= 1   # NaN/Inf: comparaisons fausses, donc refuses
-            if not bon:
-                return None, (f"log_run REFUS : candidats[{i}].{k} : nombre fini "
-                              f"dans [0, 1] attendu, recu {repr(v)[:40]}.")
-        for k in _CHAMPS_TEXTE:
-            if k in c and (not isinstance(c[k], str) or len(c[k]) > 200):
-                return None, f"log_run REFUS : candidats[{i}].{k} : chaine de 200 car. max."
-            if k in c and not c[k].isprintable():
-                return None, f"log_run REFUS : candidats[{i}].{k} : caractere non imprimable interdit."
-        if "requiert_arbitrage" in c and not isinstance(c["requiert_arbitrage"], bool):
-            return None, f"log_run REFUS : candidats[{i}].requiert_arbitrage : booleen attendu."
-    if choix not in noms:
-        return None, (f"log_run REFUS : choix {choix!r} ne nomme aucun candidat "
-                      f"({', '.join(map(repr, noms))}).")
-    return cands, None
-
-
-# --- Trace de decision rejouable (story 8.10) ------------------------------------
-# Champ OPTIONNEL `trace_decision`, pose par `--trace-decision '<json>'` : exige
-# `--candidats-json` ET `--choix`. Validation STRUCTURELLE (le canon n'importe pas
-# `gravite.py`) ; la verification arithmetique est le travail de
-# `scripts/rejouer_decisions.py`. Invalide = refus, RIEN n'est ecrit ; flag absent =
-# ligne de journal strictement inchangee.
 FLAG_TRACE = "--trace-decision"
-TRACE_OCTETS_MAX = 8192
-TRACE_PROFONDEUR_MAX = 6
-TRACE_VERSION = 1
-TRACE_TOTAL_MAX = 1000.0
-_TRACE_POIDS = ("w_attr", "kappa", "eps", "rho", "cout", "tokens", "latence", "charge",
-                "risque", "contexte")
-_TRACE_CLES = ("version", "poids", "contexte", "decisions", "plancher", "classement_ombre")
-_TRACE_DECISION_CLES = ("nom", "eligible", "raison", "total")
+FLAG_RATTRAPAGE = "--rattrapage"
+_MODES_EXCLUSIFS = ("--solde", "--verdict", "--stats", "--lister", "--dette-oracle",
+                    FLAG_RATTRAPAGE)
+FICHIER_CANDIDATS = "log_run_candidats.py"
 
 
-def _profondeur(x) -> int:
-    """Nesting depth of a parsed JSON value, iterative (no recursion on hostile input)."""
-    maxi, pile = 0, [(x, 1)]
-    while pile:
-        v, d = pile.pop()
-        if isinstance(v, (dict, list)):
-            maxi = max(maxi, d)
-            if maxi > TRACE_PROFONDEUR_MAX:
-                return maxi
-            pile.extend((e, d + 1) for e in (v.values() if isinstance(v, dict) else v))
-    return maxi
-
-
-def _refus_constante(nom):
-    raise ValueError(f"constante {nom} interdite")
-
-
-def _sans_doublon(paires):
-    d = {}
-    for k, v in paires:
-        if k in d:
-            raise ValueError(f"cle en double {k!r}")
-        d[k] = v
-    return d
-
-
-def _nombre_fini(v) -> bool:
-    return (not isinstance(v, bool) and isinstance(v, (int, float))
-            and (isinstance(v, int) or v - v == 0))
-
-
-def _contenu_sain(x) -> bool:
-    """No non-finite number, no non-printable string anywhere in the value."""
-    pile = [x]
-    while pile:
-        v = pile.pop()
-        if isinstance(v, dict):
-            for k, e in v.items():
-                if not isinstance(k, str) or not k.isprintable():
-                    return False
-                pile.append(e)
-        elif isinstance(v, list):
-            pile.extend(v)
-        elif isinstance(v, str):
-            if not v.isprintable():
-                return False
-        elif isinstance(v, float):
-            if v - v != 0:
-                return False
-    return True
-
-
-def verifier_trace(brut, noms, ombre_permise=False):
-    """(trace_validee, None) ou (None, message de refus). Jamais de pile.
-    `classement_ombre` n'est accepte que si `ombre_permise` (chemin automatique seul)."""
-    pre = "log_run REFUS : trace_decision"
-    if len(brut.encode("utf-8", "replace")) > TRACE_OCTETS_MAX:
-        return None, f"{pre} > {TRACE_OCTETS_MAX} octets."
+def _module_candidats():
+    """Le module frere, ou None s'il manque ou ne se charge pas (jamais fatal)."""
+    import importlib.util
+    chemin = os.path.join(os.path.dirname(os.path.abspath(__file__)), FICHIER_CANDIDATS)
+    if not os.path.isfile(chemin):
+        return None
     try:
-        t = json.loads(brut, parse_constant=_refus_constante, object_pairs_hook=_sans_doublon)
+        spec = importlib.util.spec_from_file_location("_log_run_candidats", chemin)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception:  # fail-open : un frere casse ne doit pas bloquer le journal
+        return None
+    return mod
+
+
+def refus_sans_candidats() -> str:
+    return (f"log_run REFUS : {FLAG_CANDIDATS}/{FLAG_CHOIX}/{FLAG_TRACE} indisponibles : "
+            f"le fichier frere {FICHIER_CANDIDATS} manque ou ne se charge pas a cote de "
+            f"log_run.py (re-synchroniser le dispositif depuis le hub). Sans ces flags, "
+            "log_run fonctionne normalement.")
+
+
+_CANDIDATS = _module_candidats()
+for _nom in (() if _CANDIDATS is None else (
+          "CANDIDATS_MAX",
+          "CANDIDATS_OCTETS_MAX",
+          "_CHAMPS_SCORE",
+          "_CHAMPS_TEXTE",
+          "verifier_candidats_choix",
+          "TRACE_OCTETS_MAX",
+          "TRACE_PROFONDEUR_MAX",
+          "TRACE_VERSION",
+          "TRACE_TOTAL_MAX",
+          "_TRACE_POIDS",
+          "_TRACE_CLES",
+          "_TRACE_DECISION_CLES",
+          "_profondeur",
+          "_refus_constante",
+          "_sans_doublon",
+          "_nombre_fini",
+          "_contenu_sain",
+          "verifier_trace",
+)):
+    globals()[_nom] = getattr(_CANDIDATS, _nom)
+
+
+# --- Contexte d'un run route (story 9.5) -----------------------------------------
+# Champ `trace_decision.contexte`, pose par `--contexte-json '{"bras_actifs": N}'` : exige
+# `--candidats-json` ET `--choix`, exclu avec `--trace-decision` (une trace manuelle porte
+# son propre contexte). Decision de l'utilisateur (2026-11-18) : `bras_actifs` SEUL, entier
+# dans [0, BRAS_ACTIFS_MAX] ; toute autre cle ou valeur = refus, RIEN n'est ecrit. Le
+# contexte est celui fixe au moment du choix, jamais reconstruit apres coup : flag absent =
+# contexte `{}` (le lot reste non comparable, `plafond_bras`).
+FLAG_CONTEXTE = "--contexte-json"
+CONTEXTE_CLES = ("bras_actifs",)
+CONTEXTE_OCTETS_MAX = 256
+BRAS_ACTIFS_MAX = 1000
+
+
+def verifier_contexte(brut):
+    """(contexte_valide, None) ou (None, message de refus). Jamais de pile."""
+    pre = "log_run REFUS : contexte"
+    if len(brut.encode("utf-8", "replace")) > CONTEXTE_OCTETS_MAX:
+        return None, f"{pre} > {CONTEXTE_OCTETS_MAX} octets."
+    try:
+        c = json.loads(brut, parse_constant=_CANDIDATS._refus_constante,
+                       object_pairs_hook=_CANDIDATS._sans_doublon)
     except (ValueError, RecursionError) as exc:
         return None, f"{pre} : JSON invalide ({str(exc)[:80]})."
-    if not isinstance(t, dict):
-        return None, f"{pre} : un objet est attendu."
-    if _profondeur(t) > TRACE_PROFONDEUR_MAX:
-        return None, f"{pre} : imbrication > {TRACE_PROFONDEUR_MAX}."
-    inconnus = sorted(set(t) - set(_TRACE_CLES))
-    if inconnus:
-        return None, f"{pre} : cle(s) inconnue(s) {inconnus} (permis : {', '.join(_TRACE_CLES)})."
-    for k in ("version", "poids", "decisions", "plancher"):
-        if k not in t:
-            return None, f"{pre} : '{k}' absent."
-    if isinstance(t["version"], bool) or t["version"] != TRACE_VERSION \
-            or not isinstance(t["version"], int):
-        return None, f"{pre} : version {TRACE_VERSION} attendue."
-    if not _contenu_sain(t):
-        return None, f"{pre} : nombre non fini ou caractere non imprimable."
-    p = t["poids"]
-    if not isinstance(p, dict) or set(p) != set(_TRACE_POIDS):
-        return None, f"{pre}.poids : exactement les cles {', '.join(_TRACE_POIDS)}."
-    for k, v in p.items():
-        if not _nombre_fini(v) or not 0 <= v <= 1e6:
-            return None, f"{pre}.poids.{k} : nombre fini dans [0, 1e6] attendu."
-    if not _nombre_fini(t["plancher"]) or abs(t["plancher"]) > TRACE_TOTAL_MAX:
-        return None, f"{pre}.plancher : nombre fini dans [-{TRACE_TOTAL_MAX:g}, {TRACE_TOTAL_MAX:g}] attendu."
-    if "contexte" in t and not isinstance(t["contexte"], dict):
-        return None, f"{pre}.contexte : un objet est attendu."
-    if "classement_ombre" in t and not ombre_permise:
-        return None, f"{pre}.classement_ombre : reserve a la trace automatique."
-    if "classement_ombre" in t:  # story 14.18 : classement GMAH en ombre, jamais decisif
-        o = t["classement_ombre"]
-        if not isinstance(o, list) or len(o) > CANDIDATS_MAX or len(set(map(str, o))) != len(o)                 or not all(isinstance(n, str) and n in noms for n in o):
-            return None, f"{pre}.classement_ombre : liste de noms de candidats distincts attendue."
-    d = t["decisions"]
-    if not isinstance(d, list) or not d or len(d) > CANDIDATS_MAX:
-        return None, f"{pre}.decisions : liste de 1 a {CANDIDATS_MAX} objets attendue."
-    vus = []
-    for i, e in enumerate(d):
-        if not isinstance(e, dict) or set(e) != set(_TRACE_DECISION_CLES):
-            return None, f"{pre}.decisions[{i}] : exactement les cles {', '.join(_TRACE_DECISION_CLES)}."
-        if not isinstance(e["nom"], str) or e["nom"] not in noms or e["nom"] in vus:
-            return None, f"{pre}.decisions[{i}].nom : nom de candidat inconnu ou en double."
-        vus.append(e["nom"])
-        if not isinstance(e["eligible"], bool):
-            return None, f"{pre}.decisions[{i}].eligible : booleen attendu."
-        if e["eligible"]:
-            ok = _nombre_fini(e["total"]) and abs(e["total"]) <= TRACE_TOTAL_MAX \
-                and e["raison"] is None
-        else:
-            ok = e["total"] is None and isinstance(e["raison"], str) and 0 < len(e["raison"]) <= 64
-        if not ok:
-            return None, (f"{pre}.decisions[{i}] : eligible = total fini dans "
-                          f"[-{TRACE_TOTAL_MAX:g}, {TRACE_TOTAL_MAX:g}] sans raison ; "
-                          "non eligible = raison texte sans total.")
-    if set(vus) != set(noms):
-        return None, f"{pre}.decisions : un candidat sans decision."
-    return t, None
+    if not isinstance(c, dict) or set(c) != set(CONTEXTE_CLES):
+        return None, (f"{pre} : un objet avec exactement la cle {', '.join(CONTEXTE_CLES)} "
+                      "est attendu (decision utilisateur du 2026-11-18).")
+    v = c["bras_actifs"]
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= BRAS_ACTIFS_MAX:
+        return None, (f"{pre}.bras_actifs : entier dans [0, {BRAS_ACTIFS_MAX}] attendu, "
+                      f"recu {repr(v)[:40]}.")
+    return {"bras_actifs": v}, None
+
+
+def extraire_contexte(argv):
+    """(argv sans le flag, brut|None, present, erreur|None)."""
+    reste, brut, present, i = [], None, False, 0
+    while i < len(argv):
+        if argv[i] == FLAG_CONTEXTE:
+            if present:
+                return argv, None, True, f"log_run REFUS : {FLAG_CONTEXTE} donne deux fois."
+            if i + 1 >= len(argv):
+                return argv, None, True, f"log_run REFUS : {FLAG_CONTEXTE} attend une valeur (contexte)."
+            brut, present = argv[i + 1], True
+            i += 2
+            continue
+        reste.append(argv[i])
+        i += 1
+    return reste, brut, present, None
 
 
 # --- Trace de decision AUTOMATIQUE (story 14.7) ----------------------------------
 # Run route (`--candidats-json` + `--choix`) journalise pendant que le mode est VERIFIE
-# actif : `log_run` construit lui-meme la trace via `scripts/construire_trace_decision.py`
-# (hub uniquement ; absent dans une cible => mode eteint, rien n'est fait). Mode eteint ou
-# non verifiable : rien, sans bruit. Mode actif et trace impossible, ou run `orchestre` sans
+# actif : `log_run` construit lui-meme la trace. Hub : via `scripts/construire_trace_decision.py`.
+# Cible (story 9.3, option B, arbitrage du 2026-12-05) : via le moteur LOCAL signe
+# `.claude/orchestration/gravite.py` du depot qui porte CE log_run (jamais un module trouve
+# plus haut), pour `--lot` SEULEMENT (revue T2, P3-C1) : hors `--lot`, une cible reste en mode
+# eteint, comme avant la story. Ni l'un ni l'autre => mode eteint, rien n'est fait. Mode eteint ou non
+# verifiable : rien, sans bruit. Mode actif et trace impossible, ou run `orchestre` sans
 # candidats : avertissement NON bloquant + marqueur `trace_absente`.
 CHAMP_TRACE_ABSENTE = "trace_absente"
+VERSION_TRACE = 1  # = rejouer_decisions.VERSION (le test de la story 9.3 les epingle ensemble)
+
+
+def _racine_depot():
+    """Racine du depot qui porte CE log_run (parent du dossier `.claude` ancetre), ou None."""
+    d = os.path.dirname(os.path.abspath(__file__))
+    while os.path.basename(d) != ".claude":
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+    return os.path.realpath(os.path.dirname(d))
+
+
+def _charger_par_chemin(nom, chemin):
+    """Execute le module `chemin`. Ses appelants attrapent `(Exception, SystemExit)` : un module
+    qui fait `sys.exit()` a l'import ne tue pas log_run (revue T2 de la story 9.3, P2-1) ;
+    KeyboardInterrupt passe toujours."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(nom, chemin)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _construire_trace_locale(g, candidats, contexte=None, poids=None):
+    """Trace v1 calculee par le moteur `g` de la cible. DOIT rester identique a
+    `scripts/rejouer_decisions.construire_trace` du hub (test_log_run_lot_cible_gmah)."""
+    p = g.valider_poids(poids)
+    decisions = []
+    for c in candidats:
+        s = g.score(c, contexte, p)
+        decisions.append({"nom": str(c.get("nom", "")), "eligible": bool(s["eligible"]),
+                          "raison": s["raison"], "total": s["total"]})
+    return {"version": VERSION_TRACE, "poids": p, "contexte": dict(contexte or {}),
+            "decisions": decisions, "plancher": g.PLANCHER_SCORE}
+
+
+def _moteur_local(racine):
+    """Cible : adaptateur (`__file__`, `rejouer.gravite()`, `rejouer.construire_trace()`) sur le
+    `.claude/orchestration/gravite.py` signe de `racine`, ou None (absent, illisible)."""
+    chemin = os.path.join(racine, ".claude", "orchestration", "gravite.py")
+    if not os.path.isfile(chemin):
+        return None
+    try:
+        g = _charger_par_chemin("gravite_cible_log_run", chemin)
+    except (Exception, SystemExit):
+        return None
+    import types
+    rejouer = types.SimpleNamespace(
+        gravite=lambda: g,
+        construire_trace=lambda c, ctx=None, p=None: _construire_trace_locale(g, c, ctx, p))
+    return types.SimpleNamespace(__file__=chemin, rejouer=rejouer)
 
 
 def _charger_constructeur():
-    """Module `construire_trace_decision` du hub, ou None (cible, fichier illisible)."""
-    d = os.path.dirname(os.path.abspath(__file__))
+    """Hub : module `construire_trace_decision` de la racine. None sinon (cible, rien, fichier
+    illisible) : hors `--lot`, une cible reste en mode eteint (revue T2 de la story 9.3, P3-C1 ;
+    le moteur local passe par `_charger_moteur_lot`). La recherche s'arrete a la racine du
+    depot : un module plante plus haut n'est jamais execute."""
+    racine = _racine_depot()
+    if racine is not None:
+        p = os.path.join(racine, "scripts", "construire_trace_decision.py")
+        if os.path.isfile(p):
+            try:
+                return _charger_par_chemin("construire_trace_decision_auto", p)
+            except (Exception, SystemExit):
+                return None
+        return None
+    d = os.path.dirname(os.path.abspath(__file__))  # hors de tout `.claude` : ancien parcours
     for _ in range(5):
         p = os.path.join(d, "scripts", "construire_trace_decision.py")
         if os.path.isfile(p):
             try:
-                import importlib.util
-                spec = importlib.util.spec_from_file_location("construire_trace_decision_auto", p)
-                mod = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(mod)
-                return mod
-            except Exception:
+                return _charger_par_chemin("construire_trace_decision_auto", p)
+            except (Exception, SystemExit):
                 return None
         d = os.path.dirname(d)
     return None
+
+
+def _charger_moteur_lot():
+    """Moteur de `--lot` (story 9.3, option B) : le constructeur du hub s'il est a la racine du
+    depot, sinon l'adaptateur sur le `gravite.py` LOCAL signe de la cible. Reserve a `--lot`
+    (revue T2, P3-C1) : la trace automatique d'un run route sans `--lot` garde
+    `_charger_constructeur` (mode eteint en cible)."""
+    racine = _racine_depot()
+    if racine is not None and not os.path.isfile(
+            os.path.join(racine, "scripts", "construire_trace_decision.py")):
+        return _moteur_local(racine)
+    return _charger_constructeur()
 
 
 def _mode_actif(mod) -> bool:
@@ -2004,34 +2435,36 @@ def _mode_actif(mod) -> bool:
         return False
 
 
-def trace_automatique(cands):
-    """(etat, trace, detail) : etat 'eteint' (rien a faire), 'ok' ou 'echec' (mode actif)."""
-    mod = _charger_constructeur()
+def trace_automatique(cands, contexte=None, lot=False):
+    """(etat, trace, detail) : etat 'eteint' (rien a faire), 'ok' ou 'echec' (mode actif).
+    `contexte` : celui de `--contexte-json` (story 9.5), sinon `{}`. `lot` : run `--lot`, seul
+    a pouvoir lire le moteur local d'une cible (P3-C1)."""
+    mod = _charger_moteur_lot() if lot else _charger_constructeur()
     if not _mode_actif(mod):
         return "eteint", None, ""
     try:
-        brut = json.dumps(mod.rejouer.construire_trace(cands, {}, None),
+        brut = json.dumps(mod.rejouer.construire_trace(cands, dict(contexte or {}), None),
                           ensure_ascii=False, allow_nan=False)
     except Exception as exc:
         return "echec", None, f"calcul impossible ({str(exc)[:80]})"
     noms = [c["nom"] for c in cands]
-    trace, refus = verifier_trace(brut, noms)
+    trace, refus = _CANDIDATS.verifier_trace(brut, noms)
     if refus:
         return "echec", None, refus
-    return "ok", _avec_classement_ombre(mod, cands, noms, trace), ""
+    return "ok", _avec_classement_ombre(mod, cands, noms, trace, contexte), ""
 
 
-def _avec_classement_ombre(mod, cands, noms, trace):
+def _avec_classement_ombre(mod, cands, noms, trace, contexte=None):
     """`trace` + `classement_ombre` (story 14.18). OMBRE : le choix effectif et le reste de la
     ligne ne changent jamais ; toute panne ou classement invalide = trace inchangee + avertissement."""
     try:
         import copy
-        res = mod.rejouer.gravite().classer(copy.deepcopy(cands), {}, None)
+        res = mod.rejouer.gravite().classer(copy.deepcopy(cands), dict(contexte or {}), None)
         if not isinstance(res, list):
             raise TypeError("classement non liste")
         ordre = [c.get("nom") if isinstance(c, dict) else None for c in res]
         brut = json.dumps({**trace, "classement_ombre": ordre}, ensure_ascii=False, allow_nan=False)
-        valide, refus = verifier_trace(brut, noms, ombre_permise=True)
+        valide, refus = _CANDIDATS.verifier_trace(brut, noms, ombre_permise=True)
         if refus:
             raise ValueError(refus)
         return valide
@@ -2041,15 +2474,18 @@ def _avec_classement_ombre(mod, cands, noms, trace):
         return trace
 
 
-def appliquer_trace_automatique(run, avec_candidats):
+def appliquer_trace_automatique(run, avec_candidats, contexte=None, lot=False):
     """Pose `trace_decision` ou `trace_absente` sur `run` (mode actif seulement), jamais bloquant."""
     if "trace_decision" in run:
         return
     if avec_candidats:
-        etat, trace, detail = trace_automatique(run["candidats"])
+        etat, trace, detail = trace_automatique(run["candidats"], contexte, lot=lot)
         if etat == "ok":
             run["trace_decision"] = trace
-        elif etat == "echec":
+        elif contexte is not None:
+            print(f"log_run AVERTISSEMENT : {FLAG_CONTEXTE} non ecrit (pas de trace_decision : "
+                  f"mode {'eteint' if etat == 'eteint' else 'actif, trace impossible'}).")
+        if etat == "echec":
             run[CHAMP_TRACE_ABSENTE] = True
             print(f"log_run AVERTISSEMENT : trace_decision non construite ({detail}) ; "
                   f"run marque {CHAMP_TRACE_ABSENTE}.")
@@ -2153,20 +2589,18 @@ RESULTAT_LOT = "en-attente-validation"  # R5 : un lot ne se solde jamais a l'app
 
 
 def _constructeur_dans_ma_racine(mod) -> bool:
-    """True seulement si `mod` vient de `<racine>/scripts/` ou `<racine>` est le depot qui
-    porte CE log_run (parent du dossier `.claude` ancetre). Un module trouve plus haut dans
-    l'arborescence (copie plantee, depot parent) n'est pas cru : `--lot` echoue ferme."""
+    """True seulement si `mod` vient de `<racine>/scripts/` (hub) ou est le moteur local
+    `<racine>/.claude/orchestration/gravite.py` (cible, story 9.3 option B), `<racine>` etant le
+    depot qui porte CE log_run (parent du dossier `.claude` ancetre). Un module trouve ailleurs
+    (copie plantee, depot parent, moteur du hub) n'est pas cru : `--lot` echoue ferme."""
     try:
-        d = os.path.dirname(os.path.abspath(__file__))
-        while os.path.basename(d) != ".claude":
-            parent = os.path.dirname(d)
-            if parent == d:
-                return False
-            d = parent
-        racine = os.path.realpath(os.path.dirname(d))
+        racine = _racine_depot()
         f = getattr(mod, "__file__", None)
-        if not f:
+        if racine is None or not f:
             return False
+        if os.path.realpath(f) == os.path.realpath(
+                os.path.join(racine, ".claude", "orchestration", "gravite.py")):
+            return True
         return os.path.realpath(os.path.dirname(os.path.dirname(f))) == racine
     except Exception:
         return False
@@ -2176,8 +2610,29 @@ def _mode_actif_lot() -> bool:
     """Signal GMAH pour `--lot` : etat signe (HMAC + arbitrage) relu par `actif_verifie`, lu
     depuis le depot de ce log_run seulement. Ni argv ni l'environnement ne le fournissent ;
     toute anomalie = False (ferme)."""
-    mod = _charger_constructeur()
+    mod = _charger_moteur_lot()
     return mod is not None and _constructeur_dans_ma_racine(mod) and _mode_actif(mod)
+
+
+def _raison_lot_ferme() -> str:
+    """Pourquoi `--lot` reste ferme (MESSAGE seulement, jamais un signal ; toute erreur = texte)."""
+    try:
+        mod = _charger_moteur_lot()
+        if mod is None:
+            return ("moteur GMAH introuvable dans ce depot : gravite.py absent ou illisible "
+                    "(.claude/orchestration/gravite.py)")
+        if not _constructeur_dans_ma_racine(mod):
+            return "moteur GMAH hors de ce depot, non cru"
+        g = mod.rejouer.gravite()
+        if not callable(getattr(g, "actif_verifie", None)):  # revue T2, P3-4 : nommer la preuve
+            return "preuve d'etat manquante : le moteur GMAH n'a pas d'actif_verifie()"
+        verif = getattr(g, "etat_verifie", None)
+        if verif is None:
+            return "etat non verifiable"
+        ok, raison = verif()
+        return f"etat signe : {raison}" if ok is not True else "etat change pendant l'appel"
+    except Exception as exc:
+        return f"etat non verifiable ({type(exc).__name__})"
 
 
 def _lot_deja_journalise(run_id) -> bool:
@@ -2197,9 +2652,414 @@ def _lot_deja_journalise(run_id) -> bool:
     return False
 
 
+FLAG_MERGE_SHA = "--merge-sha"
+_RE_MERGE_SHA = re.compile(r"[0-9a-fA-F]{7,40}")
+
+
+def extraire_merge_sha(argv):
+    """(argv sans le flag, valeur|None, erreur|None). Valeur = sha hexa de 7 a 40 caracteres."""
+    reste, val, i = [], None, 0
+    while i < len(argv):
+        if argv[i] == FLAG_MERGE_SHA:
+            if val is not None or i + 1 >= len(argv):
+                return argv, None, f"log_run REFUS : {FLAG_MERGE_SHA} attend UN sha, donne une fois."
+            val = argv[i + 1]
+            if not _RE_MERGE_SHA.fullmatch(val):
+                return argv, None, (f"log_run REFUS : {FLAG_MERGE_SHA} {val!r} n'est pas un sha "
+                                    "hexadecimal de 7 a 40 caracteres.")
+            i += 2
+            continue
+        reste.append(argv[i])
+        i += 1
+    return reste, val, None
+
+
+FLAG_REPRISE_DE = "--reprise-de"
+_RE_REPRISE_DE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # story 26.7: own rule, never re-shadow _RE_RUN_ID
+
+
+def extraire_reprise_de(argv):
+    """(argv sans le flag, run_id|None, erreur|None). Story 25.8: the explicit link a later run
+    carries to the run it redoes; point_du_jour reads it to propose `infirme`."""
+    reste, val, i = [], None, 0
+    while i < len(argv):
+        if argv[i] == FLAG_REPRISE_DE:
+            if val is not None or i + 1 >= len(argv):
+                return argv, None, f"log_run REFUS : {FLAG_REPRISE_DE} attend UN run_id, donne une fois."
+            val = argv[i + 1]
+            if not _RE_REPRISE_DE.fullmatch(val):
+                return argv, None, f"log_run REFUS : {FLAG_REPRISE_DE} {val!r} n'est pas un run_id."
+            i += 2
+            continue
+        reste.append(argv[i])
+        i += 1
+    return reste, val, None
+
+
 def extraire_lot(argv):
     """(argv sans `--lot`, present). Drapeau booleen : un lot orchestre (story 9.3)."""
     return [a for a in argv if a != FLAG_LOT], FLAG_LOT in argv
+
+
+TRAILER_TOPOLOGIE = "topologie"   # merge trailer `Topologie: <TOPOLOGIES>` (story 19.57)
+TRAILER_REPRISES = "reprises"     # merge trailer `Reprises: <integer >= 0>` (story 19.57)
+TRAILER_TOUR2 = "tour2"           # `Tour2: true | false | na`, salle only (19.57 pass 2, P3-2)
+TRAILER_MODE_SALLE = "mode-salle"     # `Mode-salle: <MODES_SALLE>`, salle only (idem)
+TRAILER_RAISON = "raison-topologie"   # `Raison-topologie: echantillonnage-19.6` (P3-3)
+RAISON_ECHANTILLONNAGE = "echantillonnage-19.6"   # = comparer_modes.RAISON_ECHANTILLONNAGE
+_TOUR2_TRAILER = {"true": True, "false": False, TOUR2_NA: TOUR2_NA}
+# merge trailer key (lower case, as git compares it) -> field of the catch-up line
+CHAMPS_TRACE = {TRAILER_TOPOLOGIE: "topologie", TRAILER_REPRISES: "reprises",
+                TRAILER_TOUR2: "tour2", TRAILER_MODE_SALLE: "mode_salle",
+                TRAILER_RAISON: "raison_topologie"}
+_RE_REPRISES_TRAILER = re.compile(r"0|[1-9][0-9]{0,8}", re.A)
+# Pass 3 (F4): NUL-separated fields (git refuses NUL in a message, so a message cannot forge a
+# record for another merge, which 0x1e/0x1f allowed); %B for the F2 placement warning.
+FORMAT_TRAILERS = "%x00%H%x00%(trailers:only,unfold)%x00%B"
+
+
+def _hors_vocabulaire(cle: str, val: str) -> str | None:
+    """Why the single value `val` of trailer `cle` is refused, or None when it is valid."""
+    if cle == TRAILER_TOPOLOGIE and val not in TOPOLOGIES:
+        return f"{val!r} hors de {' | '.join(TOPOLOGIES)}"
+    if cle == TRAILER_REPRISES and not _RE_REPRISES_TRAILER.fullmatch(val):
+        return f"{val!r} n'est pas un entier >= 0"
+    if cle == TRAILER_TOUR2 and val not in _TOUR2_TRAILER:
+        return f"{val!r} hors de {' | '.join(_TOUR2_TRAILER)}"
+    if cle == TRAILER_MODE_SALLE and val not in MODES_SALLE:
+        return f"{val!r} hors de {' | '.join(MODES_SALLE)}"
+    if cle == TRAILER_RAISON and val != RAISON_ECHANTILLONNAGE:
+        return f"{val!r} n'est pas {RAISON_ECHANTILLONNAGE}"
+    return None
+
+
+def _coherence_trailers(lus: dict, ecarter) -> None:
+    """Passes 2 and 3 (P3-2, P3-3): drops from `lus`, warning through `ecarter`, the trailers
+    that only mean something next to a kept topology. A `salle` needs its Tour2 and Mode-salle;
+    Tour2 and Mode-salle need a kept `salle`; Raison-topologie needs a kept topology."""
+    manquants = [c for c in (TRAILER_TOUR2, TRAILER_MODE_SALLE) if c not in lus]
+    if lus.get(TRAILER_TOPOLOGIE) == "salle" and manquants:
+        ecarter(TRAILER_TOPOLOGIE, f"salle sans {' ni '.join(manquants)} valide")
+        del lus[TRAILER_TOPOLOGIE]
+    if lus.get(TRAILER_TOPOLOGIE) != "salle":
+        for cle in (TRAILER_TOUR2, TRAILER_MODE_SALLE):
+            if lus.pop(cle, None) is not None:
+                ecarter(cle, "seulement avec une topologie salle gardee")
+    if TRAILER_TOPOLOGIE not in lus and lus.pop(TRAILER_RAISON, None) is not None:
+        ecarter(TRAILER_RAISON, "sans topologie gardee")
+
+
+def trace_cloture(trailers: str, sha: str = "") -> dict:
+    """Story 19.57 (AC19.57.1) : `topologie` et `reprises` tels que la cloture du lot les a
+    ecrits dans les trailers de son merge (`Topologie: <TOPOLOGIES>`, `Reprises: <entier>`),
+    lus dans la sortie de `%(trailers:only,unfold)` ; cle insensible a la casse, comme git.
+    Un champ absent, donne deux fois avec deux valeurs, ou hors de son vocabulaire reste
+    ABSENT (avertissement sur stderr) : jamais de valeur par defaut, jamais deduit.
+    Passe 2 (P3-2) : `salle` n'est gardee qu'avec `Tour2:` (true | false | na) ET
+    `Mode-salle:` (MODES_SALLE, sans alias legacy) valides, et la ligne porte alors
+    `topologie`, `tour2`, `mode_salle` ; sinon la topologie reste absente. Tour2/Mode-salle
+    hors d'une salle gardee sont ignores (avertissement). (P3-3) `Raison-topologie:` ne vaut
+    que `echantillonnage-19.6` et n'est gardee (`raison_topologie`) qu'avec la topologie.
+    Fix round (voice 2, P2-1): lines are cut on LF only, as git cuts them; str.splitlines()
+    also cut on VT, FF, FS, GS, RS, NEL, U+2028/U+2029 and CR, so ONE trailer value holding
+    one of them forged a key git never parsed (`Topologie: cascade<VT>Reprises: 5`)."""
+    vus = {}
+    for ligne in trailers.split("\n"):
+        cle, sep, val = ligne.partition(":")
+        cle = cle.strip().lower()
+        if sep and cle in CHAMPS_TRACE:
+            vus.setdefault(cle, set()).add(val.strip())
+
+    def ecarter(cle, raison):
+        print(f"log_run --rattrapage AVERTISSEMENT : trailer {cle} de {sha[:12] or '?'} "
+              f"ignore ({raison}) ; champ laisse absent.", file=sys.stderr)
+
+    lus = {}
+    for cle, valeurs in sorted(vus.items()):
+        val = next(iter(valeurs))
+        raison = (f"plusieurs valeurs {sorted(valeurs)!r}" if len(valeurs) > 1
+                  else _hors_vocabulaire(cle, val))
+        if raison is None:
+            lus[cle] = val
+        else:
+            ecarter(cle, raison)
+    _coherence_trailers(lus, ecarter)
+    return {CHAMPS_TRACE[cle]: (int(val) if cle == TRAILER_REPRISES
+                                else _TOUR2_TRAILER[val] if cle == TRAILER_TOUR2 else val)
+            for cle, val in lus.items()}
+
+
+def _hors_du_dernier_bloc(bloc: str, corps: str) -> list:
+    """Pass 3 (F2): `Topologie`/`Reprises` keys written on a line of the message body but absent
+    from the trailers git parsed (git reads only the LAST trailer block). Lines are cut on LF
+    only, as git and trace_cloture cut them (fix round, voice 2, P2-1)."""
+    lus = {l.partition(":")[0].strip().lower() for l in bloc.split("\n")}
+    lignes = [l.lstrip().lower() for l in corps.split("\n")]
+    return [c for c in (TRAILER_TOPOLOGIE, TRAILER_REPRISES)
+            if c not in lus and any(l.startswith(f"{c}:") for l in lignes)]
+
+
+def traces_cloture(sortie_git: str) -> dict:
+    """{sha: trace_cloture(...)} depuis `git log --format=FORMAT_TRAILERS` : trois champs par
+    merge (sha, trailers, corps `%B`), chacun precede de NUL (passe 3, F4). Seuls les merges
+    qui portent au moins un champ valide figurent dans le dict. (F2) Une ligne `Topologie:` ou
+    `Reprises:` du corps absente des trailers lus = avertissement nommant le merge, sans rien
+    changer a ce qui est lu."""
+    traces = {}
+    champs = sortie_git.split("\x00")
+    for i in range(1, len(champs) - 2, 3):
+        sha, bloc, corps = champs[i].strip(), champs[i + 1], champs[i + 2]
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            continue
+        mal_places = _hors_du_dernier_bloc(bloc, corps)
+        if mal_places:
+            print(f"log_run --rattrapage AVERTISSEMENT : merge {sha[:12]} : ligne(s) "
+                  f"{', '.join(c.capitalize() + ':' for c in mal_places)} hors du dernier bloc "
+                  "de trailers (git ne lit que celui-ci, avec Refs: et Co-Authored-By:) ; "
+                  "ignoree(s).", file=sys.stderr)
+        trace = trace_cloture(bloc, sha)
+        if trace:
+            traces[sha] = trace
+    return traces
+
+
+def lignes_rattrapage(sortie_git: str, deja: set, traces: dict | None = None) -> list:
+    """Story 26.3 (AC26.3.1) : une ligne de journal par merge de `git log --merges
+    --format=%H%x09%cI%x09%s`, sauf celles dont le sha est deja dans `deja` (merge_sha
+    journalise, ou rattrapage deja ecrit). `tokens` n'est JAMAIS pose (pas d'invention) ;
+    `resultat` absent : le merge ne dit ni succes ni validation utilisateur (R5).
+    Story 19.57 (AC19.57.1) : `traces` ({sha: {topologie?, reprises?, tour2?, mode_salle?,
+    raison_topologie?}}, de `traces_cloture`)
+    ajoute a la ligne ce que la cloture a ecrit dans le merge, et rien d'autre ; sans trace,
+    ni `topologie` ni `reprises` (jamais de valeur par defaut). Une ligne deja journalisee
+    n'est jamais completee apres coup : elle est sautee comme avant."""
+    merges = []
+    for brut in sortie_git.splitlines():
+        parts = brut.strip().split("\t", 2)
+        if len(parts) == 3 and re.fullmatch(r"[0-9a-f]{40}", parts[0]):
+            merges.append(parts)
+    out = []
+    for sha, date, sujet in merges:
+        prefixes = [d for d in deja if len(d) >= 7 and sha.startswith(d)]
+        if prefixes:
+            ambigus = [d for d in prefixes if sum(m[0].startswith(d) for m in merges) > 1]
+            if ambigus:
+                print(f"log_run --rattrapage AVERTISSEMENT : prefixe ambigu {ambigus[0]!r} "
+                      f"(plusieurs merges) ; {sha[:12]} saute par prudence.", file=sys.stderr)
+            continue
+        deja.add(sha)
+        ligne = {"run_id": f"rattrapage-{sha[:12]}", "ts": date,
+                 "demande": sujet[:300], "qualification": "orchestre",
+                 CHAMP_RATTRAPAGE: True, "merge_sha": sha}
+        trace = (traces or {}).get(sha) or {}
+        ligne.update((c, trace[c]) for c in CHAMPS_TRACE.values() if c in trace)
+        ligne["notes"] = (f"rattrapage du journal depuis git log --merges ({sha[:8]}) ; "
+                          "tokens non mesures, jamais estimes.")
+        out.append(ligne)
+    return out
+
+
+def _shas_journalises() -> set:
+    deja = set()
+    try:
+        fh = open(RUNS_PATH, encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return deja
+    with fh:
+        for ligne in fh:
+            try:
+                r = json.loads(ligne)
+            except ValueError:
+                continue
+            if not isinstance(r, dict):
+                continue
+            if isinstance(r.get("merge_sha"), str):
+                deja.add(r["merge_sha"].strip().lower())
+            # un lot journalise avant --merge-sha cite souvent son merge dans notes/commits
+            for champ in ("notes", "commits"):
+                v = r.get(champ)
+                texte = " ".join(map(str, v)) if isinstance(v, list) else str(v or "")
+                deja.update(m.lower() for m in _RE_SHA_TEXTE.findall(texte))
+    return deja
+
+
+_RE_SHA_TEXTE = re.compile(r"\b[0-9a-fA-F]{7,40}\b")
+
+
+def _racine_git(chemin):
+    import subprocess
+    try:
+        p = subprocess.run(["git", "-C", chemin, "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return os.path.normcase(os.path.realpath(p.stdout.strip())) if p.returncode == 0 else None
+
+
+def _sans_fantomes(sortie_git: str, depot: str, ref: str):
+    """Drop the "main into lot" merges from `git log --merges --format=%H%x09%cI%x09%P%x09%s`.
+
+    A merge is a phantom when its SECOND parent is on the ref's first-parent chain (main was
+    merged into a lot branch that came back later). Every other merge is kept, including a
+    lot merged into an integration branch that reached main through a second parent, and an
+    octopus. Returns (lines `%H\\t%cI\\t%s` for `lignes_rattrapage`, notice for the output).
+    Fail soft: if the chain cannot be read, every merge is kept (behaviour before a36c9f08:
+    a phantom line rather than a lost lot) and the notice says so. Not seen at all, here as
+    before: fast-forward and squash deliveries (no merge commit); a fast-forwarded lot that
+    holds a "main into lot" merge puts that merge on the chain, so it is kept."""
+    import subprocess
+    merges = []
+    for brut in sortie_git.splitlines():
+        parts = brut.strip().split("\t", 3)
+        if len(parts) == 4 and re.fullmatch(r"[0-9a-f]{40}", parts[0]):
+            merges.append(parts)
+    tout = "".join(f"{h}\t{d}\t{s}\n" for h, d, _par, s in merges)
+    cmd = ["git", "-C", depot, "rev-list", "--first-parent", ref, "--"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60)
+        cause = None if p.returncode == 0 else f"code {p.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        p, cause = None, type(exc).__name__
+    chaine = set(p.stdout.split()) if cause is None else set()
+    if cause is not None or not chaine:
+        return tout, (f"filtre main-into-lot indisponible ({cause or 'chaine vide'}) : "
+                      f"{len(merges)} merge(s) tous gardes, comme avant a36c9f08")
+    gardes, fantomes = [], 0
+    for h, d, par, s in merges:
+        parents = par.split()
+        if len(parents) >= 2 and parents[1] in chaine:
+            fantomes += 1
+            continue
+        gardes.append(f"{h}\t{d}\t{s}\n")
+    return "".join(gardes), (f"filtre : {fantomes} merge(s) main-into-lot ecarte(s) sur "
+                             f"{len(merges)} (second parent sur la chaine premier-parent de "
+                             f"{ref} ; {' '.join(cmd)})")
+
+
+def _traces_des_merges(depot, shas):
+    """Story 19.57 : ({sha: trace de cloture}, avis) depuis les trailers des merges.
+    Passe 3 (F1) : git illisible (code non nul, timeout, OSError) = (None, avis nommant la
+    panne) ; `rattraper` n'ecrit alors AUCUNE ligne, car une ligne journalisee n'est jamais
+    completee. Une lecture reussie sans trailer rend ({}, avis) comme avant.
+    Passe 2 (P3-1) : les trailers sont lus pour les shas EXACTS que le premier `git log`
+    a gardes (`shas`, passes sur stdin a `--no-walk=unsorted --stdin`), jamais par une
+    seconde requete de plage : une ref deplacee entre les deux appels ne change pas quel
+    merge recoit quelle trace. Aucun sha = aucun appel (`--stdin` vide lirait HEAD)."""
+    import subprocess
+    if not shas:
+        return {}, "0 merge(s) a lire : aucun trailer de cloture demande (story 19.57)"
+    cmd = ["git", "-C", depot, "log", "--no-walk=unsorted", "--stdin",
+           f"--format={FORMAT_TRAILERS}", "--"]
+    try:
+        # Fix round (voice 2, P2-1): bytes, decoded below WITHOUT newline translation; text
+        # mode turned a lone CR inside ONE trailer value into a line break git never saw.
+        p = subprocess.run(cmd, input="".join(f"{s}\n" for s in shas).encode("ascii"),
+                           capture_output=True, timeout=60)
+        erreur = (p.stderr or b"").decode("utf-8", "replace").strip()[:200]
+        cause = None if p.returncode == 0 else f"code {p.returncode} : {erreur}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        p, cause = None, type(exc).__name__
+    if cause is not None:
+        return None, (f"trailers de cloture illisibles ({cause}) : aucune ligne ecrite (une "
+                      "ligne journalisee n'est jamais completee) ; relancer quand git les lit")
+    traces = traces_cloture(p.stdout.decode("utf-8", "replace"))
+    return traces, (f"{len(traces)} merge(s) avec trailer Topologie/Reprises/Tour2/"
+                    f"Mode-salle/Raison-topologie sur {len(shas)} lu(s) (story 19.57)")
+
+
+def _fin_de_ligne_manquante(chemin) -> str:
+    """Fix round (voice 2, P2-2): "\\n" when the journal is non-empty and its last byte is not
+    b"\\n" (a line cut by a crash or written by hand), else "". Written first, through the
+    same text handle as the appended lines (same line ending), so a new line never glues to
+    the unterminated one: before, both became unreadable and the old run was lost too."""
+    try:
+        with open(chemin, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                return ""
+            fh.seek(-1, os.SEEK_END)
+            return "" if fh.read(1) == b"\n" else "\n"
+    except OSError:
+        return ""
+
+
+def _options_rattrapage(argv):
+    """(opts, refus): the options of `--rattrapage`, checked in the order the command always
+    checked them (unknown or valueless argument, --depuis format, --ref not an option,
+    --depot is the current repo), or (None, the REFUS line to print)."""
+    opts = {"--depuis": None, "--ref": "main", "--depot": "."}
+    i = 0
+    while i < len(argv):
+        if argv[i] not in opts or i + 1 >= len(argv):
+            return None, (f"log_run REFUS : {FLAG_RATTRAPAGE} --depuis AAAA-MM-JJ [--ref R] "
+                          f"[--depot CHEMIN] (argument inattendu : {argv[i]!r}).")
+        opts[argv[i]] = argv[i + 1]
+        i += 2
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", opts["--depuis"] or ""):
+        return None, f"log_run REFUS : {FLAG_RATTRAPAGE} exige --depuis AAAA-MM-JJ."
+    if opts["--ref"].startswith("-"):
+        return None, "log_run REFUS : --ref ne commence pas par '-'."
+    racine_depot, racine_ici = _racine_git(opts["--depot"]), _racine_git(".")
+    if racine_depot is None or racine_depot != racine_ici:
+        return None, (f"log_run REFUS : --depot {opts['--depot']!r} n'est pas le depot courant : ses "
+                      "merges n'iraient pas dans CE journal. Lancer depuis le depot cible.")
+    return opts, None
+
+
+def rattraper(argv) -> int:
+    """`--rattrapage --depuis AAAA-MM-JJ [--ref main] [--depot CHEMIN]` : ajoute au journal
+    une ligne `rattrapage: true` par merge absent, hors merges « main into lot »
+    (`_sans_fantomes`). Idempotent (cle : merge_sha). Un lot livre sans commit de merge
+    (fast-forward, squash) n'est pas vu : la commande ne lit que les merges."""
+    import subprocess
+    opts, refus = _options_rattrapage(argv)
+    if refus is not None:
+        print(refus)
+        return 1
+    # Every merge reachable from the ref, with its parents (%P), then `_sans_fantomes` drops
+    # the "main into lot" merges only (story 28.1 review C-F1; fix-pass s-encodage, voice A
+    # P2-1: a plain `--first-parent` also lost the lots merged through an integration branch).
+    cmd = ["git", "-C", opts["--depot"], "log", "--merges", "--topo-order",
+           f"--since={opts['--depuis']}", "--format=%H%x09%cI%x09%P%x09%s", opts["--ref"], "--"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"log_run REFUS : git log impossible ({type(exc).__name__}).")
+        return 1
+    if p.returncode != 0:
+        print(f"log_run REFUS : git log a echoue : {p.stderr.strip()[:200]}")
+        return 1
+    sortie, avis = _sans_fantomes(p.stdout, opts["--depot"], opts["--ref"])
+    # P3-1: the trailers of exactly these merges (first field of each kept line)
+    shas = [l.split("\t", 1)[0] for l in sortie.splitlines()
+            if re.fullmatch(r"[0-9a-f]{40}", l.split("\t", 1)[0])]
+    traces, avis_traces = _traces_des_merges(opts["--depot"], shas)
+    if traces is None:   # pass 3 (F1): a failed read writes nothing, never a line without trace
+        print(f"log_run --rattrapage REFUS : {avis_traces}")
+        return 1
+    avis = f"{avis} ; {avis_traces}"
+    try:
+        with _Verrou(RUNS_PATH):   # lecture des shas + ajout sous le meme verrou que --verdict
+            lignes = lignes_rattrapage(sortie, _shas_journalises(), traces)
+            # Tie on `ts` (merges of the same second, CI run 46969399627): history order,
+            # i.e. the reversed `--topo-order` output, where no merge precedes a descendant.
+            rang = {r["merge_sha"]: i for i, r in enumerate(reversed(lignes))}
+            lignes.sort(key=lambda r: (r["ts"], rang[r["merge_sha"]]))
+            # P2-2: no line to add = the journal is left as it was, even unterminated
+            prefixe = _fin_de_ligne_manquante(RUNS_PATH) if lignes else ""
+            with open(RUNS_PATH, "a", encoding="utf-8") as fh:
+                fh.write(prefixe)
+                for r in lignes:
+                    fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    except TimeoutError as exc:
+        print(f"log_run --rattrapage REFUS : {exc}")
+        return 1
+    print(f"log_run --rattrapage : {len(lignes)} ligne(s) ajoutee(s) "
+          f"(commande : {' '.join(cmd)}) ; {avis}")
+    return 0
 
 
 def main(argv) -> int:
@@ -2208,10 +3068,28 @@ def main(argv) -> int:
         print((__doc__ or "log_run : voir l'en-tete du script").strip())
         return 0
     argv, _lot = extraire_lot(argv)
+    argv, _merge_sha, _err_msha = extraire_merge_sha(argv)
+    if _err_msha or (_merge_sha is not None and not _lot):
+        print(_err_msha or f"log_run REFUS : {FLAG_MERGE_SHA} n'existe qu'avec {FLAG_LOT}.")
+        return 1
+    argv, _reprise_de, _err_rep = extraire_reprise_de(argv)
+    if _err_rep or (_reprise_de is not None and not _lot):
+        print(_err_rep or f"log_run REFUS : {FLAG_REPRISE_DE} n'existe qu'avec {FLAG_LOT}.")
+        return 1
     argv, _trace_brut, _flag_trace, _err_trace = extraire_trace(argv)
+    argv, _ctx_brut, _flag_ctx, _err_ctx = extraire_contexte(argv)
     argv, _cands_brut, _choix_brut, _flags_cc, _err_cc = extraire_candidats_choix(argv)
+    if _CANDIDATS is None and (_flag_trace or _flag_ctx or _flags_cc):
+        print(refus_sans_candidats())
+        return 1
     argv, _cout_couv, _flag_cc2, _err_cc2 = extraire_cout_couverture(argv)
     argv, _refus_val, _flag_refus, _err_refus = extraire_refus(argv)
+    argv, _cause_p, _flag_cause_p, _err_cause_p = extraire_cause_partiel(argv)
+    if _err_cause_p or (_flag_cause_p and argv and argv[0] in _MODES_EXCLUSIFS
+                        and argv[0] != "--solde"):
+        print(_err_cause_p or f"log_run REFUS : {FLAG_CAUSE_PARTIEL} n'existe qu'a l'append "
+              "ou au --solde d'un run.")
+        return 1
     if _err_refus or (_flag_refus and argv and argv[0] in _MODES_EXCLUSIFS):
         print(_err_refus or f"log_run REFUS : {FLAG_REFUS} n'existe qu'a l'append d'un run.")
         return 1
@@ -2225,11 +3103,28 @@ def main(argv) -> int:
         print(f"log_run REFUS : {FLAG_TRACE} exige {FLAG_CANDIDATS} et {FLAG_CHOIX} "
               "(ensemble).")
         return 1
+    _contexte = None
+    if _err_ctx or _flag_ctx:  # story 9.5 : refus AVANT tout chemin qui ecrit ou sort en 0
+        if _err_ctx or (argv and argv[0] in _MODES_EXCLUSIFS):
+            print(_err_ctx or f"log_run REFUS : {FLAG_CONTEXTE} n'existe qu'a l'append d'un run.")
+            return 1
+        if _cands_brut is None or _choix_brut is None:
+            print(f"log_run REFUS : {FLAG_CONTEXTE} exige {FLAG_CANDIDATS} et {FLAG_CHOIX} "
+                  "(contexte du choix).")
+            return 1
+        if _flag_trace:
+            print(f"log_run REFUS : {FLAG_CONTEXTE} et {FLAG_TRACE} s'excluent (la trace "
+                  "manuelle porte son propre contexte).")
+            return 1
+        _contexte, _refus_ctx = verifier_contexte(_ctx_brut)
+        if _refus_ctx:
+            print(_refus_ctx)
+            return 1
     if "--solde-par" in argv and not (argv and argv[0] == "--solde"):
         print("log_run : --solde-par n'a de sens qu'avec --solde (refuse)")
         return 1
     if argv and argv[0] == "--solde":
-        return solder(argv[1:])
+        return solder(argv[1:], _cause_p, _flag_cause_p)
     if argv and argv[0] == "--verdict":
         return verdict(argv[1:])
     if argv and argv[0] == "--stats":
@@ -2240,6 +3135,8 @@ def main(argv) -> int:
     # de `--solde` documentee dans `solder()`.
     if argv and argv[0] == "--lister":
         return lister(argv[1:])
+    if argv and argv[0] == FLAG_RATTRAPAGE:
+        return rattraper(argv[1:])
     if argv and argv[0] == "--dette-oracle":
         sans, total = compter_succes_sans_oracle()
         print(f"log_run : {sans} run(s) 'succes' sur {total} ne portent aucun "
@@ -2272,7 +3169,8 @@ def main(argv) -> int:
             print(f"log_run REFUS : {FLAG_LOT} exige {FLAG_CANDIDATS} et {FLAG_CHOIX}.")
             return 1
         if not _mode_actif_lot():
-            print(f"log_run : {FLAG_LOT} mode GMAH eteint ou non verifiable, lot non ecrit "
+            print(f"log_run : {FLAG_LOT} mode GMAH eteint ou non verifiable "
+                  f"({_raison_lot_ferme()}), lot non ecrit "
                   "(regle du 2026-09-07 : seulement une correction ou un bug traite).")
             return 0
         # R5 mecanique : une ligne de lot reste en attente de validation, jamais soldee ici.
@@ -2286,17 +3184,43 @@ def main(argv) -> int:
             print(f"log_run REFUS : {FLAG_LOT} exige un run_id (cle d'idempotence du lot).")
             return 1
         if _lot_deja_journalise(run["run_id"]):
-            print(f"log_run : lot {run['run_id']!r} deja journalise, rien n'est ajoute.")
+            print(f"log_run : lot {run['run_id']!r} deja journalise, rien n'est ajoute"
+                  + (f" ({FLAG_MERGE_SHA}/{FLAG_REPRISE_DE} ignores : la ligne existante n'est jamais modifiee)"
+                     if _merge_sha is not None or _reprise_de is not None else "") + ".")
             return 0
         run["lot"] = True
+        if _merge_sha is not None:
+            run["merge_sha"] = _merge_sha.lower()
+        if _reprise_de is not None:
+            run["reprise_de"] = _reprise_de
+    if "reprise_de" in run and not (_lot and _reprise_de is not None):
+        print(f"log_run REFUS : reprise_de ne s'ecrit que par {FLAG_REPRISE_DE} avec {FLAG_LOT}.")
+        return 1
+    if "merge_sha" in run and not (_lot and _merge_sha is not None):
+        print(f"log_run REFUS : merge_sha ne s'ecrit que par {FLAG_MERGE_SHA} avec {FLAG_LOT}.")
+        return 1
     if "trace_decision" in run and not _flag_trace:
         print(f"log_run REFUS : trace_decision ne s'ecrit que par {FLAG_TRACE} (jamais dans le JSON du run).")
+        return 1
+    if CHAMP_RATTRAPAGE in run:
+        print(f"log_run REFUS : {CHAMP_RATTRAPAGE} ne s'ecrit que par {FLAG_RATTRAPAGE} "
+              "(jamais dans le JSON du run : il dispense de tokens).")
         return 1
     if "cout_couverture" in run:
         print(f"log_run REFUS : cout_couverture ne s'ecrit que par {FLAG_COUT_COUV} (jamais dans le JSON du run).")
         return 1
     if _flag_cc2:
         run["cout_couverture"] = _cout_couv
+    if CHAMP_CAUSE_PARTIEL in run:
+        print(f"log_run REFUS : {CHAMP_CAUSE_PARTIEL} ne s'ecrit que par {FLAG_CAUSE_PARTIEL} "
+              "(jamais dans le JSON du run).")
+        return 1
+    refus_cause = verifier_cause_partiel(run.get("resultat"), _cause_p, _flag_cause_p)
+    if refus_cause:
+        print(refus_cause)
+        return 1
+    if _flag_cause_p:
+        run[CHAMP_CAUSE_PARTIEL] = _cause_p
     if _flag_refus:
         if "refus" in run:
             print(f"log_run REFUS : refus donne a la fois par {FLAG_REFUS} et dans le JSON du run.")
@@ -2306,7 +3230,7 @@ def main(argv) -> int:
         if "candidats" in run or "choix" in run:
             print("log_run REFUS : candidats/choix donnes a la fois par flag et dans le JSON du run.")
             return 1
-        _cands, _refus_cc = verifier_candidats_choix(_cands_brut, _choix_brut)
+        _cands, _refus_cc = _CANDIDATS.verifier_candidats_choix(_cands_brut, _choix_brut)
         if _refus_cc:
             print(_refus_cc)
             return 1
@@ -2315,7 +3239,7 @@ def main(argv) -> int:
             if "trace_decision" in run:
                 print("log_run REFUS : trace_decision donnee a la fois par flag et dans le JSON du run.")
                 return 1
-            _trace, _refus_tr = verifier_trace(_trace_brut, [c["nom"] for c in _cands])
+            _trace, _refus_tr = _CANDIDATS.verifier_trace(_trace_brut, [c["nom"] for c in _cands])
             if _refus_tr:
                 print(_refus_tr)
                 return 1
@@ -2348,6 +3272,10 @@ def main(argv) -> int:
     if refus_forme:
         print(refus_forme)
         return 1
+    refus_reprise = verifier_reprise(run)
+    if refus_reprise:
+        print(refus_reprise)
+        return 1
     refus_gt = verifier_gabarit_topologie(run)
     if refus_gt:
         print(refus_gt)
@@ -2356,11 +3284,17 @@ def main(argv) -> int:
     if refus_salle:
         print(refus_salle)
         return 1
-    _strict = not _lot and journal_strict()   # stories 19.1/19.2 (D11) : append seul, opt-in hub
+    # stories 19.1/19.2 (lot s1912) : append, `--lot` compris (quasi tous les runs depuis le
+    # 2026-10-30) ; jamais `--solde`. Opt-in hub (journal_strict).
+    _strict = journal_strict()
     if _strict:
         refus_topo = verifier_topologie_obligatoire(run)
         if refus_topo:
             print(refus_topo)
+            return 1
+        refus_agents = verifier_agents_du_plan(run)   # story 30.1, AC30.1.1
+        if refus_agents:
+            print(refus_agents)
             return 1
     if "verdict_aval" in run:
         print("log_run REFUS : verdict_aval ne s'ecrit pas a l'append.\n"
@@ -2380,6 +3314,9 @@ def main(argv) -> int:
             run["cout_couverture"] = _cc_derivee
     if _strict:
         completer_cout_inconnu(run, _jl)
+    marquer_tokens_inconnus(run, _jl)
+    if "tokens" in run and run["tokens"] is None:   # jamais sur un run mesure
+        run["cause_jointure"] = cause_jointure_fermee(run)
     refus_validation = verifier_validation_utilisateur(run, au_solde=False)
     if refus_validation:
         print(refus_validation)
@@ -2396,10 +3333,22 @@ def main(argv) -> int:
     if refus_revue:
         print(refus_revue)
         return 1
-    appliquer_trace_automatique(run, _flags_cc)
+    appliquer_trace_automatique(run, _flags_cc, _contexte, lot=_lot)
     run.setdefault("ts", datetime.datetime.now().astimezone().isoformat(timespec="seconds"))
-    with open(RUNS_PATH, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(run, ensure_ascii=False) + "\n")
+    _t = run.get("tokens")
+    if isinstance(_t, (int, float)) and not isinstance(_t, bool) and _t > TOKENS_SEUIL_AVERTISSEMENT:
+        print(MESSAGE_TOKENS_ELEVES, file=sys.stderr)   # avertissement seul : valeur conservee
+    try:
+        # P3-1 (voice 2): the lock --verdict, --rattrapage and livrer_lot take, so the append
+        # never lands between their read of the journal and their write (never reached while
+        # this process holds it: only verdict() and rattraper() take it, neither appends here)
+        with _Verrou(RUNS_PATH):
+            prefixe = _fin_de_ligne_manquante(RUNS_PATH)   # P2-2: never glued to an unterminated line
+            with open(RUNS_PATH, "a", encoding="utf-8") as fh:
+                fh.write(prefixe + json.dumps(run, ensure_ascii=False) + "\n")
+    except TimeoutError as exc:
+        print(f"log_run REFUS : {exc}")
+        return 1
     print(f"log_run : run journalise ({run['qualification']}, {len(run.get('plan', []))} etape(s))")
     avertir_validation_utilisateur(run)
     return 0
@@ -2551,7 +3500,14 @@ def _etat_marqueur(notes: str, motif: str):
 # affirmes (meme negation que ci-dessus). Vocabulaire tire de
 # MARQUEURS_VERIFICATION ; seul « exit 0 » s'ajoute, comme jeton de resultat.
 COMMANDES_PREUVE = (r"pytest", r"py -m", r"--check")
-RESULTATS_PREUVE = (r"\bpassed\b", r"\bexit 0\b", r"\b(?=[0-9]*[a-f])[0-9a-f]{7,40}\b")
+# Story 19.4 AC19.4.3 (marqueur trivial) : le jeton `passed` doit porter le compte pytest
+# N >= 1 (« 12 passed ») ; « pytest passed » ou « 0 passed » nus sont refuses. Mesure sur le
+# journal reel (succes ajoutes depuis 396d9875) : 0 run legitime touche. Le lexique du scan
+# (MARQUEURS_VERIFICATION) ne change pas : seule la preuve exigee a l'append se resserre.
+# Revue T2 : le compte est un entier ENTIER (« 0.5 passed », « 1,234 passed » refuses :
+# sans le lookbehind, \b coupe entre le separateur et le chiffre).
+MOTIF_PASSED_COMPTE = r"(?<![0-9.,])\b[1-9][0-9]* passed\b"
+RESULTATS_PREUVE = (MOTIF_PASSED_COMPTE, r"\bexit 0\b", r"\b(?=[0-9]*[a-f])[0-9a-f]{7,40}\b")
 
 
 def element_manquant_preuve(notes: str) -> str | None:
@@ -2583,10 +3539,10 @@ def refus_preuve_executable(notes: str) -> str | None:
         f"log_run REFUS : resultat 'succes' sans preuve executable : element manquant = {manque}.\n"
         + indice +
         "  Attendu dans notes : une commande (pytest | py -m ... | --check) ET un jeton de "
-        "resultat (N passed | exit 0 | sha de commit), non nies.\n"
+        "resultat (N passed avec N >= 1 | exit 0 | sha de commit), non nies.\n"
         f"  Sinon qualifier : '{CHAMP_VERIFICATION}': '{VERIFICATION_NON_VERIFIEE}' "
-        "(journalise et compte comme non verifie), ou un resultat 'partiel' / "
-        "'en-attente-validation'."
+        "(journalise et compte comme non verifie), ou un resultat 'partiel' "
+        "(avec --cause-partiel <valeur>) / 'en-attente-validation'."
     )
 
 

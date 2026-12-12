@@ -4,7 +4,7 @@
 # | garder : la signaler au hub, qui corrige le canon et re-synchronise.
 # | (Depuis le hub : « py .claude/dispositif/sync_dispositif.py » — ce script
 # |  n'est pas déployé, il n'existe pas dans ce dépôt.)
-# | Provenance canon : 4eb1f67f du 2026-11-02 — permet, au prochain sync, de dire si
+# | Provenance canon : 62d1e188 du 2026-12-12 — permet, au prochain sync, de dire si
 # | une différence vient d'une édition locale ou d'une avance du canon (voir
 # | `determiner_cause` dans sync_dispositif.py au hub).
 # +---------------------------------------------------------------------------
@@ -47,9 +47,11 @@ AGENT_SUPERVISION_STATE, AGENT_SUPERVISION_WIKI_PAGE, AGENT_SUPERVISION_WIKI_IND
 AGENT_SUPERVISION_RUNS, AGENT_SUPERVISION_ROUTING_HINTS, AGENT_SUPERVISION_DIAGNOSTIC,
 AGENT_SUPERVISION_ARBITRAGES.
 """
+import contextlib
 import datetime as dt
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -83,6 +85,11 @@ OPENHUB_DB = os.environ.get("AGENT_SUPERVISION_OPENHUB_DB") or os.path.join(
 )
 ROUTING_HINTS_PATH = os.environ.get("AGENT_SUPERVISION_ROUTING_HINTS") or os.path.join(
     REPO, ".claude", "orchestration", "routing-hints.json"
+)
+# Story 25.7: small, pre-filtered, bounded, sanitized extract read by the SubagentStart
+# hook (reading the 700 KB routing-hints.json cost ~1.5 s p50 per sub-agent start).
+SUBAGENT_HINTS_PATH = os.environ.get("AGENT_SUPERVISION_SUBAGENT_HINTS") or os.path.join(
+    os.path.dirname(ROUTING_HINTS_PATH), "subagent_hints.json"
 )
 DIAGNOSTIC_PATH = os.environ.get("AGENT_SUPERVISION_DIAGNOSTIC") or os.path.join(
     SUP_DIR, "diagnostic.json"
@@ -122,7 +129,72 @@ ECHEC_PRUDENCE_MIN = 2  # échecs en orchestration à partir desquels un agent p
 # run — seuil structurellement atteignable, ne remplace pas la branche echecs (gardée
 # pour le jour où `echec` sera vraiment utilisé), s'y ajoute.
 REPRISE_PRUDENCE_SEUIL = 2  # reprises sur un même run à partir desquelles il compte comme "fort"
-REPRISES_PRUDENCE_MIN_RUNS = 2  # runs à forte reprise avant qu'un agent/skill passe en prudence
+REPRISES_PRUDENCE_MIN_RUNS = 5  # runs minimum pour qu'un agent soit mesurable (taux de fortes reprises)
+REPRISES_PRUDENCE_MIN_AGENTS = 5  # agents mesurables minimum pour qu'une médiane flotte ait un sens
+
+
+def _mediane(valeurs: list) -> float:
+    v = sorted(valeurs)
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def prudence_reprises(par_agent: dict, exclus=()) -> tuple:
+    """Agents dont la part de runs à fortes reprises dépasse médiane flotte + MAD.
+
+    Remplace le seuil absolu (>= 2 runs) : il dépendait du volume de runs, pas de
+    l'écart à la flotte. Retourne `(prudence, statut)`. Moins de
+    REPRISES_PRUDENCE_MIN_AGENTS agents mesurables (>= REPRISES_PRUDENCE_MIN_RUNS runs,
+    taux fini) -> liste vide ET `statut["raison_vide"]` renseignée, jamais l'ancienne
+    règle en silence. Comparaison stricte (égalité à la médiane+MAD = hors prudence) ;
+    MAD = 0 -> seuil = médiane ; taux nul jamais retenu.
+
+    Dénominateur = TOUS les runs journalisés de l'agent (n + en_cours +
+    en_attente_validation + partiels), pas seulement les soldés `n` : un run encore
+    ouvert ou partiel peut déjà porter de fortes reprises, les exclure sous-estimerait
+    le taux ; les inclure le dilue au pire (choix assumé, finding 25.6).
+
+    Portée (story 30.1, AC30.1.3) : `runs_fortes_reprises` ne compte que les reprises
+    PORTÉES PAR UNE ÉTAPE du plan (entier `reprises` sur l'étape de l'agent). Un run dont
+    aucune étape ne porte ses reprises n'entre ici pour aucun agent : il va au compteur
+    `reprises_non_imputables` de routing-hints.json, que cette fonction ne lit pas.
+    """
+    taux = {}
+    for agent, e in par_agent.items():
+        total = sum(e.get(k, 0) or 0 for k in ("n", "en_cours", "en_attente_validation", "partiels"))
+        if total < REPRISES_PRUDENCE_MIN_RUNS:
+            continue
+        t = (e.get("runs_fortes_reprises", 0) or 0) / total
+        if t == t and t not in (float("inf"), float("-inf")):
+            taux[agent] = (t, e.get("runs_fortes_reprises", 0) or 0, total)
+    statut = {"agents_mesurables": len(taux), "mediane": None, "mad": None,
+              "seuil": None, "raison_vide": None}
+    if len(taux) < REPRISES_PRUDENCE_MIN_AGENTS:
+        statut["raison_vide"] = (
+            f"{len(taux)} agent(s) mesurable(s) (>= {REPRISES_PRUDENCE_MIN_RUNS} runs) "
+            f"< {REPRISES_PRUDENCE_MIN_AGENTS} : médiane flotte non significative"
+        )
+        return [], statut
+    rates = [t[0] for t in taux.values()]
+    med = _mediane(rates)
+    mad = _mediane([abs(r - med) for r in rates])
+    seuil = med + mad
+    statut.update(mediane=med, mad=mad, seuil=seuil)
+    out = []
+    for agent, (t, fortes, total) in sorted(taux.items()):
+        if agent in exclus or t <= seuil or t <= 0:
+            continue
+        out.append({
+            "cible": agent,
+            "raison": (
+                f"reprises répétées en orchestration ({fortes} run(s) à >= "
+                f"{REPRISE_PRUDENCE_SEUIL} reprise(s) sur {total} : {t:.0%} > "
+                f"médiane flotte {med:.0%} + MAD {mad:.0%})"
+            ),
+        })
+    if not out:
+        statut["raison_vide"] = "aucun agent au-dessus de médiane + MAD"
+    return out, statut
 MARK_START = "<!-- TODO-AGENTS:START"
 MARK_END = "<!-- TODO-AGENTS:END -->"
 HTML_MARK_START = "<!-- TODO-AGENTS-HTML:START"
@@ -366,7 +438,30 @@ SIDECHAIN_BUDGET_S = 20.0        # au-dela : on cesse d'analyser les NOUVEAUX fi
 # Version de l'HEURISTIQUE n0/n1 (rendu_conforme, commit_affirme, CMD_*_RE, compteurs).
 # A relever quand elle change : le cache `sidechain_cache` n'est invalide que par
 # [mtime_ns, taille] et `reset_si_detecteur_change` (DETECTOR_VERSION) ne le vide pas.
-SIDECHAIN_VERSION = 1
+def _charger_grammaire():
+    """Grammaire unique des slots (story 29.2), cherchee a cote de ce fichier puis dans le
+    canon du hub. Absente (copie du kit sans elle) : None, et `rendu_conforme` garde sa
+    lecture historique."""
+    for chemin in (os.path.join(SUP_DIR, "grammaire_rendu.py"),
+                   os.path.join(SUP_DIR, "..", "dispositif", "canon", "grammaire_rendu.py")):
+        if not os.path.isfile(chemin):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("grammaire_rendu", chemin)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception:  # noqa: BLE001 - fail-open : le scan ne s'arrete jamais la-dessus
+            return None
+    return None
+
+
+GRAMMAIRE = _charger_grammaire()
+# 2 : libelle `FAITS DU BRIEF INFIRMES` accepte (story 28.44) ;
+# 3 : compteur « mutation vue rouge » refait (lexique, negations, portees) ;
+# 4 : slots du bloc final lus par la grammaire unique (story 29.3) ; une copie sans la
+#     grammaire reste en 3 (sa lecture n'a pas change), et passera en 4 quand elle l'aura.
+SIDECHAIN_VERSION = 4 if GRAMMAIRE is not None else 3
 
 
 def appliquer_version_sidechain(state: dict) -> bool:
@@ -542,13 +637,45 @@ def surdeclaration_restreinte(rendu: str, path: str) -> int:
 
 GABARIT_EXECUTOR_RE = re.compile(r"^[ \t]*GABARIT[ \t]*:[ \t]*EXECUTOR-LOT", re.M)
 MUTATION_PROOF_RE = re.compile(r"MUTATION[ \t]+PROOF")
-MUTATION_RE = re.compile(r"\bmutation|\bmutant", re.I)
-ROUGE_RE = re.compile(r"\b(?:rouge|red|fail\w*)\b", re.I)
-PHRASE_RE = re.compile(r"\n|(?<=[.;!?])\s+")
+# Mention portee a cote de n1 mutation_ratio tant que le compteur lit une tournure de phrase
+# dans un texte libre : il ne prouve pas qu'une mutation a ete vue rouge.
+MENTION_MUTATION = "mesure non fiable : lit une tournure de phrase"
+# --- « mutation vue rouge » (n1) : lexique et portees ----------------------------------
+# Lexique et portees : pluriels (mutants, mutations), issues killed/tue/caught ; « 0 failed » ne
+# compte pas et « non-regression » n'est pas une negation. 49 tournures (29 positives, 20
+# negatives) sont figees par un test, qui exige 0 faux negatif et 0 faux positif.
+MUTATION_RE = re.compile(r"(?<!\w)mut(?:ation|ant|mut(?!\w)|[eé]e?s?(?!\w)|ated(?!\w))", re.I)
+# « rouge/red » (et « fail » nu) n'affirment rien seuls : il leur faut un participe ou une
+# position de resultat. `fail-open`, `fail_closed`, « red flag » ne sont pas des issues.
+ROUGE_RE = re.compile(r"(?<![\w-])(?:rouges?|red|fail)(?![\w-])(?!\s+flags?(?!\w))", re.I)
+# Issues qui s'affirment d'elles-memes ; « failed to start » n'est pas un test rouge.
+ISSUE_RE = re.compile(
+    r"(?<![\w-])(?:killed|kills|tu[eé]e?s?|caught|detected|d[eé]tect[eé]e?s?"
+    r"|fail(?:s|ed|ing|ures?)|[eé]chou(?:e|es|ent|[eé]e?s?)|[eé]checs?|(?-i:KO))"
+    r"(?![\w-])(?!\s+to(?!\w))", re.I)
+PHRASE_RE = re.compile(r"(?<=[.;!?])\s+(?=[A-ZÀ-ÖØ-Þ])")  # « cf. l. 612 » ne coupe pas
 PARTICIPE_RE = re.compile(
-    r"(?<!\w)(?:pos[eé]e?s?|vue?s?|seen|observ[eé]e?s?|fait\s+passer|turned|went|failed|fails)(?!\w)",
-    re.I)
+    r"(?<!\w)(?:pos[eé]e?s?|vue?s?|seen|observ[eé]e?s?|observed|fait\s+passer|turned|went"
+    r"|failed|fails|applied|appliqu[eé]e?s?)(?!\w)", re.I)
 A_FAIRE_RE = re.compile(r"(?<!\w)(?:a\s+faire|à\s+faire|to\s+do|todo|pr[eé]vue?s?|planned)(?!\w)", re.I)
+# Negation propre au compteur (commit_affirme garde NEGATION_RE) : + 0, zero, none, n't,
+# skipped ; « non- » d'un mot compose (« non-regression ») n'est PAS une negation.
+NEGATION_MUT_RE = re.compile(
+    r"(?<![\w-])(?:pas|aucune?s?|rien|jamais|non|not|never|no|none|sans|ne|n['’]ai|n['’]a"
+    r"|z[eé]ro|skipped|\w*n['’]t)(?![\w-])|(?<![\w.,/])0(?![\w.,])", re.I)
+PORTEE_RE = re.compile(r"[.;!?,:\n|()]|->|=>|→|(?<!\w)(?:mais|but|et|and)(?!\w)|\s[-–—]\s", re.I)
+FIN_APRES_RE = re.compile(r"[.;!?,\n|()]|->|=>|→|(?<!\w)(?:et|and)(?!\w)", re.I)
+RESULTAT_DELIM = (":", "|", "->", "=>", "→")
+COMPTE_RE = re.compile(r"\s*(?:\d+\s*/\s*\d+\s*)?")
+VOIR_RE = re.compile(r"(?<!\w)(?:voir|see)(?!\w)", re.I)
+ATTENDU_RE = re.compile(r"\s*(?:attendue?s?|expected|esp[eé]r[eé]e?s?)(?!\w)", re.I)
+MOT_RE = re.compile(r"[\w'’/]+")
+FENETRE_MUT = 300  # caracteres lus de part et d'autre d'une occurrence : cout borne
+# Plafond d'occurrences evaluees par appel de mutation_vue_rouge, toutes phrases confondues :
+# chacune relit deux fenetres de FENETRE_MUT caracteres (~200 microsecondes mesurees), donc
+# sans plafond le cout croit avec le rendu (16 667 occurrences = 3,5 s). Un rendu reel en
+# porte quelques dizaines ; budget epuise sans affirmation, la reponse est False.
+MAX_OCCURRENCES_MUT = 2000
 
 
 def brief_executor_lot(brief: str) -> bool:
@@ -559,16 +686,114 @@ def brief_executor_lot(brief: str) -> bool:
     return bool(GABARIT_EXECUTOR_RE.search(h) or MUTATION_PROOF_RE.search(h))
 
 
+def _items(rendu: str) -> list:
+    """Items du rendu : une ligne non indentee ouvre un item ; une ligne indentee (sous-item,
+    suite) et les lignes de tableau consecutives s'y rattachent ; une ligne vide le clot."""
+    items, courant, tableau = [], [], False
+    for ligne in rendu.split("\n"):
+        if not ligne.strip():
+            if courant:
+                items.append("\n".join(courant))
+            courant, tableau = [], False
+            continue
+        est_tableau = ligne.lstrip().startswith("|")
+        if courant and not (ligne[:1] in (" ", "\t") or (est_tableau and tableau)):
+            items.append("\n".join(courant))
+            courant = []
+        courant.append(ligne)
+        tableau = est_tableau
+    if courant:
+        items.append("\n".join(courant))
+    return items
+
+
+def _avant(phrase: str, debut: int):
+    """(delimiteur, segment) : le texte qui precede `debut` depuis le dernier delimiteur."""
+    texte = phrase[max(0, debut - FENETRE_MUT):debut]
+    correspondances = list(PORTEE_RE.finditer(texte))
+    dernier = correspondances[-1] if correspondances else None
+    return (dernier.group(0), texte[dernier.end():]) if dernier else ("", texte)
+
+
+def _apres(phrase: str, fin: int) -> str:
+    """Le texte qui suit `fin` jusqu'au prochain delimiteur ; passe « : » et « mais/but »
+    (« vue rouge : non », « rouge attendu mais non observe »)."""
+    texte = phrase[fin:fin + FENETRE_MUT]
+    m = FIN_APRES_RE.search(texte)
+    return texte[:m.start()] if m else texte
+
+
+def _nie(texte: str, mots: int = None) -> bool:
+    if mots is not None:
+        texte = " ".join(MOT_RE.findall(texte)[:mots])
+    return bool(NEGATION_MUT_RE.search(texte))
+
+
+def _mutation_affirmee(phrase: str, m) -> bool:
+    """La mutation n'est ni niee (« no mutant », « mutation not run », « skipped ») ni
+    seulement prevue (« mutation prevue »), sauf prevue PUIS posee."""
+    avant = " ".join(MOT_RE.findall(_avant(phrase, m.start())[1])[-3:])
+    apres = _apres(phrase, m.end())
+    if _nie(avant) or _nie(apres, 3):  # 3 mots : « code non teste » plus loin ne nie rien
+        return False
+    proche = avant + " " + " ".join(MOT_RE.findall(apres)[:3])
+    if A_FAIRE_RE.search(proche):
+        a = A_FAIRE_RE.search(apres)
+        return bool(a and PARTICIPE_RE.search(apres[a.end():]))
+    return True
+
+
+def _issue_affirmee(phrase: str, r, rouge: bool, participe: bool = False) -> bool:
+    """L'issue n'est niee ni avant (meme portee) ni juste apres (2 mots), n'est ni attendue
+    ni a faire ; « rouge/red » exige en plus un participe dans la phrase ou une position de
+    resultat (« proof: RED », « -> RED », « | rouge | », « 3/3 red »), et pas « voir/see »."""
+    delim, avant = _avant(phrase, r.start())
+    apres = phrase[r.end():r.end() + FENETRE_MUT]
+    if (_nie(avant) or _nie(_apres(phrase, r.end()), 2) or ATTENDU_RE.match(apres)
+            or A_FAIRE_RE.search(avant)):
+        return False
+    if not rouge:
+        return True
+    if VOIR_RE.search(avant):
+        return False
+    resultat = delim.strip() in RESULTAT_DELIM and COMPTE_RE.fullmatch(avant)
+    return bool(resultat or participe)
+
+
+def _a_evaluer(motif, phrase: str, budget: list):
+    """Les occurrences de `motif` dans `phrase` tant que le budget du rendu n'est pas epuise
+    (liste d'un entier, partagee entre les phrases) : chacune relit deux fenetres de
+    FENETRE_MUT caracteres."""
+    for m in motif.finditer(phrase):
+        if budget[0] <= 0:
+            return
+        budget[0] -= 1
+        yield m
+
+
 def mutation_vue_rouge(rendu: str) -> bool:
-    """Une mutation VUE ROUGE : « mutation/mutant » ET « rouge/red/fail » dans la meme
-    phrase ou le meme item, avec un PARTICIPE passe (pose, vue, seen, « fait passer »), sans
-    negation avant « rouge » (meme regle que commit_affirme) et sans « a faire/prevue » ;
-    une simple mention (« mutation prevue », « faire une mutation ... voir rouge ») ne compte pas."""
-    for p in PHRASE_RE.split(rendu):
-        r = ROUGE_RE.search(p)
-        if (r and MUTATION_RE.search(p) and PARTICIPE_RE.search(p)
-                and not A_FAIRE_RE.search(p) and not _negation_precede(p[:r.start()])):
-            return True
+    """Une mutation VUE ROUGE : dans la meme phrase d'un meme item (un sous-item indente ou un
+    tableau restent dans l'item), une mention de mutation AFFIRMEE et une issue AFFIRMEE :
+    tue/killed/caught/detected/failed/echoue/echec/KO, ou rouge/red avec participe ou en
+    position de resultat. Une mention niee (« 0 failed », « no test went red »), attendue,
+    a faire ou un simple projet (« pour voir le test rouge ») ne compte pas.
+    Le travail d'un appel est borne : au plus MAX_OCCURRENCES_MUT occurrences evaluees, toutes
+    phrases confondues ; budget epuise sans affirmation -> False (cote prudent)."""
+    budget = [MAX_OCCURRENCES_MUT]
+    for item in _items(rendu):
+        for phrase in PHRASE_RE.split(item):
+            mentions = _a_evaluer(MUTATION_RE, phrase, budget)
+            if not any(_mutation_affirmee(phrase, m) for m in mentions):
+                if budget[0] <= 0:
+                    return False
+                continue
+            participe = bool(PARTICIPE_RE.search(phrase))  # une fois par phrase : cout lineaire
+            for rx, rouge in ((ISSUE_RE, False), (ROUGE_RE, True)):
+                issues = _a_evaluer(rx, phrase, budget)
+                if any(_issue_affirmee(phrase, r, rouge, participe) for r in issues):
+                    return True
+            if budget[0] <= 0:
+                return False
     return False
 
 
@@ -627,12 +852,75 @@ def _fin_tolerable(fin: str) -> bool:
     return all(len(x) <= FIN_LIGNE_MAX for x in fin.split("\n"))
 
 
+def _slots_grammaire(g):
+    return (("STATUT", g.statut), ("COMMIT", g.commit), ("FAITS", g.faits_infirmes),
+            ("INFORMATION", g.information_insuffisante), ("NON FERM", g.non_ferme))
+
+
+def rendu_conforme_grammaire(rendu: str, g=None) -> bool:
+    """Lecture par la grammaire unique (story 29.3) : une ligne de libelle par slot (libelle
+    en debut de ligne, decoration markdown toleree, deux-points exige, hors bloc de code),
+    les 5 dans l'ordre a partir de la DERNIERE ligne STATUT, puis une courte fin (la valeur
+    du dernier slot et les lignes suivantes, memes bornes que la lecture historique)."""
+    g = GRAMMAIRE if g is None else g
+    slots = _slots_grammaire(g)
+    lignes = rendu.replace("\r\n", "\n").split("\n")
+    hors_code, dans_code = [], False
+    for i, ligne in enumerate(lignes):
+        if g._FENCE.match(ligne):
+            dans_code = not dans_code
+        elif not dans_code:
+            hors_code.append(i)
+
+    def _est(i, nom, lire):
+        return (nom in _sans_accent_maj(lignes[i]) and not _ligne_citee(lignes[i])
+                and lire(lignes[i])["brut"] is not None)
+
+    debuts = [i for i in hors_code if _est(i, "STATUT", g.statut)]
+    if not debuts:
+        return False
+    k = debuts[-1]
+    for nom, lire in slots[1:]:
+        suite = [i for i in hors_code if i > k and _est(i, nom, lire)]
+        if not suite:
+            return False
+        k = suite[0]
+    valeur = lignes[k].split(":", 1)[1] if ":" in lignes[k] else ""
+    return _fin_tolerable("\n".join([valeur] + lignes[k + 1:]))
+
+
+# Decoration de tete d'une ligne de libelle (meme classe que la grammaire) : si elle porte
+# un `>`, la ligne est CITEE. La grammaire la lit (decoration toleree), n0 la refuse
+# (decision utilisateur du 2026-12-05, story 29.3, regle 2 : un bloc cite puis un aveu
+# ne clot pas le rendu) ; ce refus vaut pour n0 seulement.
+CITATION_RE = re.compile(r"^[ 	>*_`#+-]*")
+
+
+def _ligne_citee(ligne: str) -> bool:
+    return ">" in CITATION_RE.match(ligne).group(0)
+
+
+def _sans_accent_maj(ligne: str) -> str:
+    return ligne.replace("É", "E").replace("é", "e").upper()
+
+
 def rendu_conforme(rendu: str) -> bool:
     """Les 5 slots, dans l'ordre, a partir du DERNIER `STATUT` en debut de ligne, et le
     bloc CLOT le rendu : apres le dernier slot il ne reste qu'une courte fin (bornes
     FIN_LIGNE_MAX par ligne et FIN_TOTAL_MAX au total). Accents/casse tolerants.
+    Story 29.3 : lu par la grammaire unique quand elle est la (`rendu_conforme_grammaire`),
+    sinon par la lecture historique ci-dessous (copie du kit sans la grammaire).
     Limite : seule la FORME du bloc final est verifiee, jamais le contenu des slots."""
+    if GRAMMAIRE is not None:
+        return rendu_conforme_grammaire(rendu)
+    return rendu_conforme_historique(rendu)
+
+
+def rendu_conforme_historique(rendu: str) -> bool:
+    """Lecture d'avant la story 29.3 : sous-chaines, sans deux-points exige."""
     texte = rendu.replace("É", "E").replace("é", "e").upper()
+    # Libelle unifie (story 28.44) : `FAITS DU BRIEF INFIRMES` vaut le slot `FAITS INFIRM`.
+    texte = texte.replace("FAITS DU BRIEF INFIRM", "FAITS INFIRM")
     debuts = [m.start() for m in STATUT_LIGNE_RE.finditer(texte)]
     if not debuts:
         return False
@@ -652,8 +940,8 @@ def _type_agent(f: str) -> str:
             meta = json.load(fh)
         if isinstance(meta, dict) and isinstance(meta.get("agentType"), str):
             return meta["agentType"]
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception:  # noqa: BLE001 - absent or unreadable meta: unknown type
+        return "(inconnu)"
     return "(inconnu)"
 
 
@@ -721,6 +1009,7 @@ def mesure_sidechains(tdir: str, cache: dict = None, budget_s: float = None) -> 
                               if n1["declarants"] else None)
     n1["mutation_ratio"] = (round(n1["mutation_vue_rouge"] / n1["mutation_denominateur"], 3)
                             if n1["mutation_denominateur"] else None)
+    n1["mutation_note"] = MENTION_MUTATION
     for bloc, cle in ((n0, "non_conformes"), (n1, "sans_outil")):
         bloc[cle + "_total"] = len(bloc[cle])
         bloc[cle] = bloc[cle][:LISTE_MAX]
@@ -799,7 +1088,7 @@ def scan_journal_usage(state: dict) -> int:
     if offset > 0:
         try:
             with open(chemin, "rb") as fh:
-                empreinte = hashlib.sha1(fh.read(offset)).hexdigest()
+                empreinte = hashlib.sha1(fh.read(offset), usedforsecurity=False).hexdigest()
         except OSError:
             empreinte = None
         if empreinte is not None and state.get("usage_empreinte") not in (None, empreinte):
@@ -845,7 +1134,7 @@ def scan_journal_usage(state: dict) -> int:
     # qu'un simple `offset > taille` laisserait passer (meme taille ou plus long).
     try:
         with open(chemin, "rb") as fh:
-            state["usage_empreinte"] = hashlib.sha1(fh.read(offset)).hexdigest()
+            state["usage_empreinte"] = hashlib.sha1(fh.read(offset), usedforsecurity=False).hexdigest()
     except OSError:
         pass
     return n
@@ -1569,12 +1858,48 @@ def catalogue_gaps(runs: list) -> dict:
     return gaps
 
 
-def build_runs_stats(runs: list):
+def _reprises_d_etape(valeur):
+    """Entier >= 0 strict (ni bool, ni float, ni texte) ou None : seule une etape qui porte
+    un tel entier est « porteuse » de ses reprises (story 30.1, AC30.1.3). Meme lecture pour
+    les `reprises` du run (lot s-301f, voix 2 P3-5) : tout le reste compte 0, sans lever."""
+    if isinstance(valeur, int) and not isinstance(valeur, bool) and valeur >= 0:
+        return valeur
+    return None
+
+
+def _imputer_reprises(run: dict, reprises) -> tuple:
+    """([(agent, reprises portees par son etape)], reste non imputable >= 0). Etape non
+    objet ou agent non texte : ignore, jamais d'exception. Seules les reprises des etapes
+    effectivement imputees a un agent (libelle texte non vide) se retranchent du total du
+    run : celles d'une etape sans agent utilisable (None, vide, non texte) restent dans le
+    reste non imputable au lieu de disparaitre (lot s-301f, voix 2 P2-1)."""
+    etapes = [e for e in (run.get("plan") or []) if isinstance(e, dict)]
+    imputees = [(e.get("agent"), _reprises_d_etape(e.get("reprises")) or 0) for e in etapes
+                if isinstance(e.get("agent"), str) and e.get("agent")]
+    total = reprises if isinstance(reprises, int) and not isinstance(reprises, bool) else 0
+    return imputees, max(total - sum(p for _, p in imputees), 0)
+
+
+def _cumuler_non_imputable(compteur: dict, reste: int) -> None:
+    if reste > 0:
+        compteur["runs"] += 1
+        compteur["reprises"] += reste
+        compteur["runs_fortes_reprises"] += int(reste >= REPRISE_PRUDENCE_SEUIL)
+
+
+def build_runs_stats(runs: list, avec_non_imputable: bool = False):
     """Plan vs réel (O-C) : taux de réussite par playbook et par agent, à partir de runs.jsonl.
 
     Approximation assumée : un run n'enregistre qu'un résultat global (log_run.py, format
-    O-A/O-B inchangé), donc chaque agent du plan hérite du résultat et des reprises du run
-    entier — pas de granularité par étape.
+    O-A/O-B inchangé), donc chaque agent du plan hérite du résultat du run entier.
+
+    Story 30.1 (AC30.1.3) : les reprises, elles, ne s'héritent plus. Une étape qui porte un
+    entier `reprises` reçoit les siennes ; les autres étapes du run n'en reçoivent aucune.
+    Un run sans étape porteuse est « non imputable » : ses reprises (ou le reste non porté)
+    vont dans un compteur à part au lieu de peser sur chaque agent du plan, et
+    `runs_fortes_reprises` suit la même règle. Le playbook garde les reprises du run.
+    `avec_non_imputable=True` rend ce compteur en troisième valeur ; par défaut, la forme
+    de retour (par_playbook, par_agent) est inchangée pour les appelants existants.
 
     `en-cours` (run journalisé dès la composition du plan, avant l'exécution) est compté
     à part : il ne dit encore ni réussite ni échec, donc l'inclure dans `n` fausserait les
@@ -1621,16 +1946,19 @@ def build_runs_stats(runs: list):
         elif resultat == "echec":
             e["echecs"] += 1
 
+    non_imputable = {"runs": 0, "reprises": 0, "runs_fortes_reprises": 0}
     for r in runs:
         resultat = r.get("resultat")
-        reprises = r.get("reprises") or 0
+        reprises = _reprises_d_etape(r.get("reprises")) or 0
         playbook = r.get("playbook")
         if playbook:
             cumuler(par_playbook, playbook, resultat, reprises)
-        for etape in r.get("plan") or []:
-            agent = etape.get("agent")
-            if agent:
-                cumuler(par_agent, agent, resultat, reprises)
+        imputees, reste = _imputer_reprises(r, reprises)
+        for agent, portee in imputees:
+            cumuler(par_agent, agent, resultat, portee)
+        _cumuler_non_imputable(non_imputable, reste)
+    if avec_non_imputable:
+        return par_playbook, par_agent, non_imputable
     return par_playbook, par_agent
 
 
@@ -1940,10 +2268,56 @@ def _noms_fantomes(noms) -> set:
                         for r in racines)}
 
 
+_CTRL_RE = re.compile("[\x00-\x1f\x7f\u2028\u2029]")
+SUBAGENT_LIGNE_MAX = 300
+SUBAGENT_PRUDENCE_MAX = 40
+SUBAGENT_VERIFS_MAX = 20
+
+
+def _assainir(v, n=SUBAGENT_LIGNE_MAX) -> str:
+    """One line, no control char (C0, DEL, U+2028/2029), at most n chars."""
+    return _CTRL_RE.sub(" ", str(v if v is not None else ""))[:n].strip()
+
+
+def extrait_subagent_hints(hints: dict) -> dict:
+    """Story 25.7: only what the SubagentStart hook injects, bounded and sanitized
+    (routing-hints content is generated, unauthenticated data)."""
+    prud = []
+    for e in hints.get("prudence") or []:
+        if isinstance(e, dict) and _assainir(e.get("cible")):
+            prud.append({"cible": _assainir(e.get("cible"), 120),
+                         "raison": _assainir(e.get("raison"))})
+    verifs = [_assainir(v) for v in hints.get("verifications_oubliees") or []
+              if isinstance(v, str) and _assainir(v)]
+    return {"prudence": prud[:SUBAGENT_PRUDENCE_MAX],
+            "verifications_oubliees": verifs[:SUBAGENT_VERIFS_MAX]}
+
+
+def ecrire_subagent_hints(hints: dict) -> None:
+    """Best-effort, atomic (tmp file in the same dir + os.replace): never kills the scan."""
+    tmp = SUBAGENT_HINTS_PATH + ".tmp"
+    try:
+        contenu = json.dumps(extrait_subagent_hints(hints), ensure_ascii=False, indent=1)
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(contenu)
+        os.replace(tmp, SUBAGENT_HINTS_PATH)
+    except Exception:  # noqa: BLE001 - the hook falls back to nothing
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def build_routing_hints(state: dict, fam: dict, par_playbook: dict, par_agent: dict, diagnostic,
-                        runs: list = None, arbitrages: list = None) -> dict:
+                        runs: list = None, arbitrages: list = None,
+                        non_imputable: dict = None) -> dict:
     """Sens superviseur → orchestrateur (conception §6) : ce que le scan mesure, appliqué
-    par la skill agent-orchestrator lors de la composition d'un plan."""
+    par la skill agent-orchestrator lors de la composition d'un plan.
+
+    `non_imputable` : 3e valeur de `build_runs_stats(..., avec_non_imputable=True)` ; ses
+    reprises sont publiées en un entier, `reprises_non_imputables`, à côté de `agents`
+    (story 30.1, lot s-301f, voix 3 P1-2) : sans étape porteuse, les reprises d'un run ne
+    pèsent sur aucun agent, et ce compteur dit combien la mesure par agent n'en voit pas."""
     skills = state.get("skills", {})
     # `eprouves` et `verifications_oubliees` lisaient encore le SEUL canal transcripts,
     # six lignes sous le commentaire qui annonce les quatre canaux (revue 2026-09-02) :
@@ -2006,20 +2380,14 @@ def build_routing_hints(state: dict, fam: dict, par_playbook: dict, par_agent: d
     for agent, e in sorted(par_agent.items()):
         if agent in deja:
             continue
-        if e["echecs"] >= ECHEC_PRUDENCE_MIN and e["echecs"] > e["succes"]:
+        if e.get("echecs", 0) >= ECHEC_PRUDENCE_MIN and e.get("echecs", 0) > e.get("succes", 0):
             prudence.append({
                 "cible": agent,
-                "raison": f"échecs répétés en orchestration ({e['echecs']}/{e['n']} runs)",
+                "raison": f"échecs répétés en orchestration ({e['echecs']}/{e.get('n', 0)} runs)",
             })
-        elif e.get("runs_fortes_reprises", 0) >= REPRISES_PRUDENCE_MIN_RUNS:
-            prudence.append({
-                "cible": agent,
-                "raison": (
-                    f"reprises répétées en orchestration "
-                    f"({e['runs_fortes_reprises']} run(s) à >= {REPRISE_PRUDENCE_SEUIL} "
-                    f"reprise(s) sur {e['n']})"
-                ),
-            })
+    deja = {p["cible"] for p in prudence}
+    reprises, prudence_reprises_statut = prudence_reprises(par_agent, exclus=deja)
+    prudence.extend(reprises)
     gaps = catalogue_gaps(runs or [])
     # Fiabilité de la mesure elle-même (finding state-transcripts-absents,
     # 2026-09-02) : `mesure_incomplete` est calculé et persisté dans state.json par
@@ -2057,7 +2425,11 @@ def build_routing_hints(state: dict, fam: dict, par_playbook: dict, par_agent: d
         "verifications_oubliees": verifs_oubliees,
         "playbooks": par_playbook,
         "agents": par_agent,
+        # Reprises qu'aucune étape ne porte : hors de `agents` (dont chaque valeur reste un
+        # dict par agent), un entier au même niveau (story 30.1, AC30.1.3, lot s-301f).
+        "reprises_non_imputables": int((non_imputable or {}).get("reprises", 0) or 0),
         "prudence": prudence,
+        "prudence_reprises": prudence_reprises_statut,
         "trous_catalogue": [
             {"resolution": res, "nom": nom, "n": n}
             for (res, nom), n in sorted(gaps.items(), key=lambda kv: -kv[1])
@@ -2912,6 +3284,321 @@ def commits_non_pousses():
     return commits
 
 
+def ecrire_budgets_classe() -> None:
+    """Story 25.2: recompute BUDGETS_CLASSE_MIN (2 x median per class) into the generated json.
+
+    Fail-open (a scan never fails for this) but not mute: returns after a stderr line.
+    Paths follow the other overrides (AGENT_CONVERGENCE_BUDGETS, else next to STATE_PATH,
+    usage like scan_journal_usage), so a test never writes the real json.
+    """
+    if SUP_DIR not in sys.path:
+        sys.path.append(SUP_DIR)
+    try:
+        import convergence
+    except ImportError:
+        return  # project without convergence.py (not exported): function has no object there
+    try:
+        usage = os.environ.get("AGENT_SUPERVISION_USAGE") or os.path.join(SUP_DIR, "usage.jsonl")
+        cible = convergence.budgets_env() or os.path.join(
+            os.path.dirname(STATE_PATH), "budgets_classe.json")
+        convergence.ecrire_budgets(convergence.lire_journal(usage), cible)
+    except Exception as exc:  # noqa: BLE001
+        print("budgets_classe.json non regenere : " + type(exc).__name__, file=sys.stderr)
+
+
+# Story 28.5: recurrence and request inbox at SessionStart, bounded like
+# point_du_jour.rafraichir_amelioration. Both scripts are hub-only: absent from a copy = no-op.
+RECURRENCE_DELAI_S = 20  # bound of the whole chain: recurrence.py then boite_demandes.py --rediger
+RECURRENCE_DELAI_MIN_S = 5  # less than this left in the SessionStart budget: nothing launched
+RECURRENCE_ECHEC_PAUSE_S = 6 * 3600  # after a failure, no relaunch for 6 h (AC28.5.2)
+BUDGET_SESSIONSTART_S = 45  # settings.json kills this hook at 60 s
+_DEBUT_SCAN = time.monotonic()
+_RE_CREEES = re.compile(r"\bcreees=(\d+)")
+_RE_REDIGEES = re.compile(r"\brediger: (\d+) story")
+
+
+def _module_lancement_borne():
+    """`.claude/hooks/_lancement_borne.py` (kit helper), or None: never an unbounded launch
+    (subprocess.run's timeout is not a bound on Windows, see `_git_texte`)."""
+    try:
+        hooks = os.path.join(os.path.dirname(SUP_DIR), "hooks")
+        if hooks not in sys.path:
+            sys.path.append(hooks)
+        import _lancement_borne as lancement_borne
+        return lancement_borne
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _sonde_recurrence(racine):
+    """None when the machine is quiet, else the reason: the rule of
+    `scripts/rejouer_suites.sonde_charge` (no other pytest, CPU under file_nonreg.SEUIL_CPU),
+    loaded by path, the scan's `sys.path` restored afterwards. Unknown load = loaded (epic 28:
+    no trigger runs when the probe is red)."""
+    chemin = os.path.join(racine, "scripts", "rejouer_suites.py")
+    chemins = list(sys.path)
+    try:
+        if not os.path.isfile(chemin):
+            return "sonde absente : charge inconnue"
+        spec = importlib.util.spec_from_file_location("_sonde_rejouer_suites", chemin)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.sonde_charge()
+    except Exception as exc:  # noqa: BLE001
+        return f"sonde non chargee ({type(exc).__name__}) : charge inconnue"
+    finally:
+        sys.path[:] = chemins
+
+
+def _tampon_recent(chemin, maintenant):
+    """True while a failure stamp is younger than RECURRENCE_ECHEC_PAUSE_S. A stamp dated in
+    the future is ignored: a skewed clock must not pause the trigger for good."""
+    try:
+        age = maintenant - os.path.getmtime(chemin)
+    except (OSError, TypeError, ValueError):
+        return False
+    return 0 <= age < RECURRENCE_ECHEC_PAUSE_S
+
+
+def _poser_tampon(chemin, note, maintenant):
+    with contextlib.suppress(OSError, TypeError, ValueError, OverflowError):
+        with open(chemin, "w", encoding="utf-8") as fh:
+            fh.write(note)
+        os.utime(chemin, (maintenant, maintenant))
+
+
+def _lancer_chaine(lb, etapes, racine, fin):
+    """Run each (script, args) in turn, all within the shared monotonic deadline `fin`.
+    Returns (failure note or None, decoded stdouts). Stops at the first failure."""
+    sorties = []
+    for script, args in etapes:
+        nom = os.path.basename(script)
+        delai = fin - time.monotonic()
+        try:
+            if delai <= 0:
+                raise subprocess.TimeoutExpired(script, 0)
+            r = lb.lancer_borne([sys.executable, script, *args], delai=delai, cwd=racine)
+        except subprocess.TimeoutExpired:
+            return f"delai depasse ({nom})", sorties
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return f"echec ({nom})", sorties
+        if r.returncode != 0:
+            return f"echec ({nom}, code {r.returncode})", sorties
+        sortie = r.stdout
+        sorties.append(sortie.decode("utf-8", "replace") if isinstance(sortie, bytes)
+                       else str(sortie or ""))
+    return None, sorties
+
+
+def _compte(motif, sorties, rang):
+    m = motif.search(sorties[rang]) if len(sorties) > rang else None
+    return int(m.group(1)) if m else 0
+
+
+def _note_recurrence(sorties):
+    """One ASCII line when the chain created something, else None."""
+    creees, redigees = _compte(_RE_CREEES, sorties, 0), _compte(_RE_REDIGEES, sorties, 1)
+    if not (creees or redigees):
+        return None
+    return (f"recurrence : {creees} demande(s) creee(s) ; boite de demandes : {redigees} "
+            "story(ies) proposee(s)-auto au brouillon (jamais epics.md ; promotion = votre "
+            "decision : py scripts/boite_demandes.py --promouvoir N.M)")
+
+
+def declencher_recurrence(racine=None, tampon=None, delai_s=RECURRENCE_DELAI_S,  # noqa: PLR0913
+                          args_recurrence=(), args_boite=(), sonde=None, lanceur=None,
+                          horloge=time.time, budget_s=BUDGET_SESSIONSTART_S, debut=None):
+    """Story 28.5: `scripts/recurrence.py` then `scripts/boite_demandes.py --rediger` at
+    SessionStart, through the bounded launcher (motif of point_du_jour.rafraichir_amelioration).
+
+    0 token, never pytest, propose only (R4): recurrence appends candidate requests to
+    demandes.jsonl, boite_demandes drafts them as `proposée-auto` stories in its draft (default
+    C:/tmp/autonomie/inbox/stories.md), never in epics.md. Nothing is launched when the two
+    scripts are absent (fleet copies), a failure stamp is younger than RECURRENCE_ECHEC_PAUSE_S,
+    the bounded launcher is absent, less than RECURRENCE_DELAI_MIN_S is left of the SessionStart
+    budget, the probe is red or unknown, or a test calls without redirected arguments (a test
+    never writes the real inbox). A timeout, a non-zero exit or a launch error writes the stamp
+    (mtime = `horloge()`) and returns one ASCII note; a success removes the stamp and returns a
+    note only when something was created. Fail-open: never raises."""
+    try:
+        if os.environ.get("PYTEST_CURRENT_TEST") and not (args_recurrence and args_boite):
+            return None
+        racine = racine or REPO
+        scripts = [os.path.join(racine, "scripts", n) for n in ("recurrence.py", "boite_demandes.py")]
+        tampon = tampon or os.path.join(SUP_DIR, "recurrence_sessionstart.echec")
+        if not all(map(os.path.isfile, scripts)) or _tampon_recent(tampon, horloge()):
+            return None
+        lb = lanceur or _module_lancement_borne()
+        depart = _DEBUT_SCAN if debut is None else debut
+        if lb is None or min(delai_s, budget_s - (time.monotonic() - depart)) < RECURRENCE_DELAI_MIN_S:
+            return None
+        if (sonde or (lambda: _sonde_recurrence(racine)))() is not None:
+            return None
+        fin = time.monotonic() + min(delai_s, budget_s - (time.monotonic() - depart))
+        etapes = ((scripts[0], list(args_recurrence)), (scripts[1], ["--rediger", *args_boite]))
+        echec, sorties = _lancer_chaine(lb, etapes, racine, fin)
+        if echec:
+            _poser_tampon(tampon, echec, horloge())
+            return ("recurrence et boite de demandes : declenchement auto non fait ("
+                    + echec + "), pas de relance avant 6 h")
+        with contextlib.suppress(OSError):
+            os.remove(tampon)
+        return _note_recurrence(sorties)
+    except Exception:  # noqa: BLE001 - fail-open: a SessionStart is never blocked
+        return None
+
+
+# Story 28.9: the brief template optimiser relaunched at SessionStart once OPTIMISEUR_SEUIL new
+# runs carry `gabarit` AND `brief_version`. Hub-only optimiser: absent from a copy = no-op.
+OPTIMISEUR_SEUIL = 10  # applied 2026-11-27 (epic 28 arbitration), revisable by arbitration
+OPTIMISEUR_DELAI_S = 15  # bound of the relaunch, capped by what is left of the SessionStart budget
+
+
+def _marque_valide(m, taille, lire_octet):
+    """(debut, lu, n) when the mark is ints with 0 <= debut <= lu <= taille, n >= 0 and both offsets
+    on a line boundary of the journal; else None."""
+    if not isinstance(m, dict):
+        return None
+    debut, lu, n = (m.get(k) for k in ("debut", "lu", "n"))
+    if not (all(type(v) is int for v in (debut, lu, n)) and 0 <= debut <= lu <= taille and n >= 0):
+        return None
+    if any(p and lire_octet(p - 1) != b"\n" for p in (debut, lu)):
+        return None
+    return debut, lu, n
+
+
+def _lire_marque_optimiseur(chemin, taille, lire_octet):
+    """(debut, lu, n, damaged): `debut` = first byte of the pending batch, `lu` = bytes already
+    counted, `n` = qualifying runs in [debut, lu). Missing mark = (0, 0, 0, False). A mark that is
+    unreadable, ahead of the journal (truncated) or off a line boundary is re-anchored at the end."""
+    try:
+        with open(chemin, encoding="utf-8") as fh:
+            m = json.load(fh)
+    except FileNotFoundError:
+        return 0, 0, 0, False
+    except (OSError, ValueError):
+        m = None
+    valide = _marque_valide(m, taille, lire_octet)
+    return (*valide, False) if valide else (taille, taille, 0, True)
+
+
+def _ecrire_marque_optimiseur(chemin, debut, lu, n):
+    """Atomic (temp file + os.replace in the same folder): a crash never leaves half a mark."""
+    tmp = f"{chemin}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"debut": debut, "lu": lu, "n": n}, fh)
+        os.replace(tmp, chemin)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+
+
+def _compter_runs_gabarit(chemin, lu, taille):
+    """Qualifying runs in the complete lines of [lu, taille) and the end of the last complete line
+    (a partial last line, being appended, is left for the next session)."""
+    n, fin = 0, lu
+    with open(chemin, "rb") as fh:
+        fh.seek(lu)
+        for ligne in fh:
+            if not ligne.endswith(b"\n") or fin + len(ligne) > taille:
+                break
+            fin += len(ligne)
+            if b'"brief_version"' not in ligne:
+                continue
+            try:
+                run = json.loads(ligne.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if isinstance(run, dict) and all(isinstance(run.get(k), str) and run[k].strip()
+                                             for k in ("gabarit", "brief_version")):
+                n += 1
+    return n, fin
+
+
+def _avancer_marque_optimiseur(runs, marque):
+    """Count the bytes added since the mark and keep the progress. Returns (debut, fin, total) of
+    the pending batch, or a warning string when the mark had to be re-anchored."""
+    taille = os.path.getsize(runs)
+    if not os.path.exists(marque):
+        # Premier lancement (revue T1 de s-289) : l'historique existant ne compte pas, sinon un
+        # journal deja plein declencherait une relance a la premiere session. On ancre a la fin.
+        _ecrire_marque_optimiseur(marque, taille, taille, 0)
+        return taille, taille, 0
+
+    def lire_octet(pos):
+        with open(runs, "rb") as fh:
+            fh.seek(pos)
+            return fh.read(1)
+
+    d, lu, n, abimee = _lire_marque_optimiseur(marque, taille, lire_octet)
+    if abimee:
+        _ecrire_marque_optimiseur(marque, d, lu, n)
+        return "optimiseur de gabarits : marque illisible ou en avance sur runs.jsonl, reancree a la fin"
+    ajout, fin = _compter_runs_gabarit(runs, lu, taille)
+    if fin != lu:  # progress kept even when nothing runs: the next session reads only new bytes
+        _ecrire_marque_optimiseur(marque, d, fin, n + ajout)
+    return d, fin, n + ajout
+
+
+def _lancer_optimiseur(lb, cmd, delai, racine, total):
+    """The bounded relaunch: the optimiser's first stdout line (its cost announcement), nothing
+    when it wrote nothing (batch already proposed), or one short warning on failure."""
+    try:
+        r = lb.lancer_borne(cmd, delai=delai, cwd=racine)
+    except subprocess.TimeoutExpired:
+        return f"optimiseur de gabarits : relance non faite (delai {delai:.0f} s depasse), {total} runs neufs non repris"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return f"optimiseur de gabarits : relance en echec (lancement), {total} runs neufs non repris"
+    if r.returncode != 0:
+        return f"optimiseur de gabarits : relance en echec (code {r.returncode}), {total} runs neufs non repris"
+    sortie = r.stdout.decode("utf-8", "replace") if isinstance(r.stdout, bytes) else str(r.stdout or "")
+    lignes = [ligne.strip() for ligne in sortie.splitlines() if ligne.strip()]
+    return lignes[0].encode("ascii", "replace").decode("ascii")[:400] if lignes else None
+
+
+def declencher_optimiseur_gabarits(racine=None, runs=None, marque=None, candidats=None,  # noqa: PLR0913
+                                   delai_s=OPTIMISEUR_DELAI_S, sonde=None, lanceur=None,
+                                   budget_s=BUDGET_SESSIONSTART_S, debut=None):
+    """Story 28.9 (AC28.9.1): `.claude/orchestration/optimiseur_gabarits.py relance` once at least
+    OPTIMISEUR_SEUIL runs NEW since its last relaunch carry `gabarit` and `brief_version`.
+
+    New = after the mark `optimiseur_gabarits_marque.json` (byte offsets of runs.jsonl, so neither
+    naive nor aware timestamps matter; each session counts only the bytes added since). The mark is
+    TAKEN (written atomically) BEFORE the launch: a second session starting at once sees nothing
+    new, or races to the same candidate id `gabarits-relance-<end>` that candidats_lib refuses to
+    write twice. A failed or slow relaunch is not retried on the same runs. Silent unless it runs:
+    then ONE ASCII line, the optimiser's announcement of its proof cost (garde-fou 2), or a short
+    warning. Nothing runs under pytest without redirected paths, when the probe is red, or with
+    less than RECURRENCE_DELAI_MIN_S left of the SessionStart budget. Fail-open: never raises."""
+    try:
+        if os.environ.get("PYTEST_CURRENT_TEST") and not (runs and marque and candidats):
+            return None
+        racine = racine or REPO
+        script = os.path.join(racine, ".claude", "orchestration", "optimiseur_gabarits.py")
+        runs = runs or RUNS_PATH
+        marque = marque or os.path.join(SUP_DIR, "optimiseur_gabarits_marque.json")
+        if not (os.path.isfile(script) and os.path.isfile(runs)):
+            return None
+        lot = _avancer_marque_optimiseur(runs, marque)
+        if isinstance(lot, str) or lot[2] < OPTIMISEUR_SEUIL:
+            return lot if isinstance(lot, str) else None
+        lb = lanceur or _module_lancement_borne()
+        delai = min(delai_s, budget_s - (time.monotonic() - (_DEBUT_SCAN if debut is None else debut)))
+        if lb is None or delai < RECURRENCE_DELAI_MIN_S:
+            return None
+        if (sonde or (lambda: _sonde_recurrence(racine)))() is not None:
+            return None
+        d, fin, total = lot
+        _ecrire_marque_optimiseur(marque, fin, fin, 0)
+        cmd = [sys.executable, script, "relance", "--runs", runs, "--debut", str(d), "--fin", str(fin),
+               "--candidats", candidats or os.path.join(SUP_DIR, "candidats")]
+        return _lancer_optimiseur(lb, cmd, delai, racine, total)
+    except Exception:  # noqa: BLE001 - fail-open: a SessionStart is never blocked
+        return None
+
+
 def main(argv) -> int:
     state = {} if "--full" in argv else load_state()
     # --full repart d'un state vide : la version d'heuristique du disque sert de reference,
@@ -2950,18 +3637,20 @@ def main(argv) -> int:
                 dt.datetime.now().astimezone().isoformat(timespec="seconds") if rupture
                 else prec.get("version_depuis"))
     save_state(state)
+    ecrire_budgets_classe()
     fam = installed_skills()
     runs = [r for r in load_jsonl(RUNS_PATH) if isinstance(r, dict)]  # ligne non-objet : ignoree
     arbitrages = load_arbitrages()
     todos = build_todos(state.get("skills", {}), fam, catalogue_gaps(runs),
                         arbitrages, state=state)
 
-    par_playbook, par_agent = build_runs_stats(runs)
+    par_playbook, par_agent, non_imputable = build_runs_stats(runs, avec_non_imputable=True)
     diagnostic = load_diagnostic()
     diag_todos = diagnostic_todos(diagnostic, arbitrages)
     masques = diagnostic_masques(diagnostic, arbitrages)
     diag_a_jour = diagnostic_a_jour(diagnostic, runs)
-    hints = build_routing_hints(state, fam, par_playbook, par_agent, diagnostic, runs, arbitrages)
+    hints = build_routing_hints(state, fam, par_playbook, par_agent, diagnostic, runs, arbitrages,
+                                non_imputable=non_imputable)
     # Cle NEUVE `variantes` (jamais `playbooks`, dont les lecteurs ne la connaissent pas) :
     # verdicts de `optimiseur.py`, calcules sur les memes runs. Fail-open, mais pas muet :
     # module absent (ImportError) = rien d'ecrit ; tout autre echec laisse sa trace
@@ -2980,6 +3669,7 @@ def main(argv) -> int:
         os.makedirs(hints_dir, exist_ok=True)
     with open(ROUTING_HINTS_PATH, "w", encoding="utf-8") as fh:
         json.dump(hints, fh, ensure_ascii=False, indent=1)
+    ecrire_subagent_hints(hints)
 
     page_dir = os.path.dirname(WIKI_PAGE)
     if page_dir:
@@ -3085,6 +3775,17 @@ def main(argv) -> int:
         print(f"  {len(commits_non_pousses_)} commit(s) local(-aux) jamais pousse(s) "
               f"({apercu}{suite}) - git push reste hors allowlist (choix delibere), "
               "a valider par vous.")
+    # Story 28.5, LAST: a slow or failed launch never delays nor hides the lines above.
+    sys.stdout.flush()
+    try:
+        note_recurrence = declencher_recurrence()
+    except Exception:  # noqa: BLE001 - never block the session start
+        note_recurrence = None
+    if note_recurrence:
+        print("  " + note_recurrence)
+    note_optimiseur = declencher_optimiseur_gabarits()  # story 28.9: fail-open, one line at most
+    if note_optimiseur:
+        print("  " + note_optimiseur)
     return 0
 
 
