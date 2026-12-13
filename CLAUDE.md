@@ -7,6 +7,8 @@ de restitution PowerPoint. Livrable principal : l'export `.pptx` produit depuis
 
 ## Commandes
 
+sonar : voir sonar-project.properties
+
 ```bash
 cd app
 npm install
