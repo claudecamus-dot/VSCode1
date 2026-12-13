@@ -15,6 +15,14 @@ commande EST le lanceur (position de commande dans un segment, pas une simple me
 - lancer : uvicorn, gunicorn, flask run, `py|python -m uvicorn|gunicorn|http.server`,
   npm|yarn|pnpm start|dev|serve, serve_wiki.py, serveur-dev.ps1 sans `-StopOnly` ;
 - purger : Stop-Process, taskkill, Get-ProcessusServeur, pkill, kill <pid>.
+  EXCEPTION (2026-11-02, "corrige le garde-fou") : un sous-agent peut arreter le
+  navigateur de TEST qu'il a lance (Chrome headless, profil C:/tmp/vep1/prof, port 9333,
+  reste vivant jusqu'au faucheur SessionStart). Permis seulement si le segment vise UN
+  PID explicite (`taskkill [/F] [/T] /PID <n>`, `Stop-Process -Id <n> [-Force]`,
+  `kill [-9] <n>`) ET que ce PID, resolu a l'execution du hook (Get-CimInstance, delai
+  5 s ; mesure 2026-11-02 sous charge : 4.2-4.6 s, 3 s echouait 2 fois sur 3), est chrome/msedge avec `--user-data-dir` sous C:/tmp. Tout le reste reste
+  refuse : /IM, -Name, pkill, plusieurs PID, PID non resolu (FAIL-CLOSED pour la purge),
+  navigateur hors C:/tmp, PID d'un serveur. Un sous-agent ne purge jamais un SERVEUR.
 `serveur-dev.ps1 -StopOnly` reste permis : c'est l'arrêt scopé au port, le geste qui a
 justement servi à réparer l'incident.
 
@@ -76,6 +84,70 @@ def _segments(cmd: str):
             yield seg, mots
 
 
+NAVIGATEURS = {"chrome.exe", "msedge.exe", "chrome", "msedge"}
+PROFIL_TEST = re.compile(r"--user-data-dir=?\s*\"?c:[\\/]+tmp[\\/]", re.I)
+
+
+DELAI_RESOLVEUR_S = 5
+
+
+def _lancer(cmd, *, delai):
+    """Shared bounded launcher (outputs to temp files, process tree killed on expiry).
+    Absent helper -> ImportError -> unresolved -> refused by the caller (fail-closed)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import _lancement_borne as lb
+    return lb.lancer_borne(cmd, delai=delai)
+
+
+def _resoudre_pid(pid: int):
+    """(image, ligne de commande) du PID, ou None si non resolu. Windows seulement."""
+    try:
+        r = _lancer(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             f"$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid:d}';"
+             "if($p){$p.Name;$p.CommandLine}"],
+            delai=DELAI_RESOLVEUR_S)
+        lignes = r.stdout.decode("utf-8", "replace").splitlines()
+        if r.returncode != 0 or len(lignes) < 2:
+            return None
+        return lignes[0].strip(), " ".join(lignes[1:])
+    except Exception:  # noqa: BLE001 - unresolved = refused by the caller
+        return None
+
+
+def navigateur_de_test(pid: int) -> bool:
+    info = _resoudre_pid(pid)
+    if not info:
+        return False
+    image, cmdline = info
+    if image.lower() not in NAVIGATEURS or ".." in cmdline:
+        return False
+    return bool(PROFIL_TEST.search(cmdline))
+
+
+_ENTIER = re.compile(r"[0-9]+")  # ASCII only: isdigit() accepts superscripts
+
+
+def _pid_unique(w0: str, m: list) -> int | None:
+    """Le PID si le segment de purge vise UN PID explicite et rien d'autre."""
+    reste = m[1:]
+    if w0 == "taskkill":
+        autres = [t for t in reste if t not in ("/f", "/t")]
+        if len(autres) == 2 and autres[0] == "/pid" and _ENTIER.fullmatch(autres[1]):
+            return int(autres[1])
+        return None
+    if w0 == "stop-process":
+        autres = [t for t in reste if t != "-force"]
+        if len(autres) == 2 and autres[0] == "-id" and _ENTIER.fullmatch(autres[1]):
+            return int(autres[1])
+        return None
+    if w0 == "kill":
+        autres = [t for t in reste if t not in ("-9", "-15", "-kill", "-term")]
+        if len(autres) == 1 and _ENTIER.fullmatch(autres[0]):
+            return int(autres[0])
+    return None
+
+
 def _motif_segment(seg: str, mots: list) -> str | None:
     m = [_mot(t) for t in mots]
     w0 = m[0]
@@ -112,10 +184,15 @@ def _motif_segment(seg: str, mots: list) -> str | None:
     if w0.endswith("serve_wiki.py"):
         return "serve_wiki.py"
 
-    if w0 in PURGES:
-        return w0
-    if w0 == "kill" and any(re.fullmatch(r"\d+", t) for t in m[1:]):
-        return "kill <pid>"
+    if w0 in PURGES or (w0 == "kill" and any(re.fullmatch(r"\d+", t) for t in m[1:])):
+        # raw tokens: _mot() strips paths, which would turn "/PID" into "pid"
+        try:  # purge judgement is fail-CLOSED: any error refuses
+            pid = _pid_unique(w0, [w0] + [t.strip("\"'`").lower() for t in mots[1:]])
+            if pid is not None and navigateur_de_test(pid):
+                return None
+        except Exception:  # noqa: BLE001
+            pass
+        return w0 if w0 in PURGES else "kill <pid>"
     return None
 
 

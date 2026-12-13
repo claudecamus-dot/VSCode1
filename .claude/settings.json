@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_dispatch_pretooluse.py\" guard_destructive_git.py warn_verif_before_commit.py guard_service.py",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_dispatch_pretooluse.py\" guard_destructive_git.py warn_verif_before_commit.py guard_service.py warn_commit_sans_ref.py temoin_stash_sous_agent.py",
             "timeout": 130,
             "statusMessage": "Gardes shell (dispatcher, un seul processus)..."
           }
@@ -124,7 +124,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_dispatch_userpromptsubmit.py\" orchestrator_gate.py faucher_orphelins.py --limite-min 20",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_dispatch_userpromptsubmit.py\" orchestrator_gate.py faucher_orphelins.py rappel_rotation_session.py story_mode.py --limite-min 20",
             "timeout": 45,
             "statusMessage": "Grille de qualification orchestrateur..."
           }
@@ -152,6 +152,44 @@
             "type": "command",
             "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/liberer_perimetres.py\"",
             "timeout": 30
+          },
+          {
+            "type": "command",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_terminaison_etayee.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/subagent_start_routing_hints.py\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_terminaison_etayee.py\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "py \"$CLAUDE_PROJECT_DIR/.claude/hooks/consignes_compaction.py\"",
+            "timeout": 10
           }
         ]
       }

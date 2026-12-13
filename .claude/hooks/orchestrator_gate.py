@@ -37,10 +37,12 @@ partait donc se faire committer dans les 5 dépôts : `.gitignore` du hub, et
 l'ignore aussi dans `arbre_sale()`, sans quoi il serait signalé « reliquat de la séance
 précédente » à chaque démarrage, pour toujours.
 """
+import contextlib
 import datetime as dt
 import json
 import os
 import sys
+import threading
 
 GRID = (
     "[orchestrateur] Qualifier en silence : demande de travail multi-etapes ou "
@@ -92,7 +94,6 @@ try:
     _stdin_borne, _ecrire_journal_stdin, _journal_attente = _lier(globals(), __file__)
 except Exception:  # noqa: BLE001 - exported without the helper: still bounded
     def _lsb(delai=15.0, flux=None):
-        import threading
         f = flux if flux is not None else sys.stdin
         boite = {}
 
@@ -137,12 +138,10 @@ def _stdin_ou_fail_open(delai=15.0):
 
 def _armer_chien_de_garde():
     """Bounded lifetime (< the 30 s hook timeout); no-op when the helper is absent."""
-    try:
+    with contextlib.suppress(Exception):  # noqa: BLE001
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from _stdin_borne import armer_chien_de_garde
+        from _stdin_borne import armer_chien_de_garde  # noqa: PLC0415 - fail-open, optional
         armer_chien_de_garde(25.0, 0)
-    except Exception:  # noqa: BLE001
-        pass
 
 
 def main() -> int:

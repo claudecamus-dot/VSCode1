@@ -6,6 +6,13 @@ Hard eligibility filters run FIRST and are never compensable.
 Score fields accept only int/float (not bool): Decimal, Fraction, bytes, str, np.float32 and
 np.int64 (not int/float subclasses) are excluded as entree_non_finie; a finite value below 0 is
 excluded as entree_hors_plage; a value above 1 stays clipped to 1 by _clip (story 8.8).
+Story 21.6 (option B): a missing or None `preuve` is not read as 0 by score(): the candidate is
+kept and the eligible result lists it in `donnees_absentes` (empty list when nothing is absent).
+Follow-up s-216b (arbitration 2026-11-22, "ok reco 0,5"): the absent factor is the fixed prior
+PREUVE_A_PRIORI (0.5), never 1 (an unproven candidate no longer outranks a measured preuve above
+0.5) and never 0; score_lineaire() uses the same prior. comparer() and classer() carry
+`donnees_absentes` per candidate (comparer: [nom, criteria] pairs in input order; classer:
+Classement.donnees_absentes, one {"nom", "donnees_absentes"} per returned candidate).
 
 CLI: py .claude/orchestration/gravite.py on --arbitrage <key> | off | status | comparer <file.json>
 `comparer` (story 8.6) is read-only: it prints classic / gravitational / linear orders as JSON and
@@ -95,6 +102,17 @@ POIDS_MAX = 100.0  # upper bound of every other weight
 KAPPA_MIN, KAPPA_MAX = 1e-9, 1e6
 POIDS_PLANCHER = {"cout": 0.01, "risque": 0.01}  # cost and risk penalties can never be switched off
 CHAMPS_SCORE = ("priorite", "fit", "preuve", "reuse", "distance") + PENALITES
+# story 21.6: criteria whose absence score() reports in `donnees_absentes` instead of reading 0
+CRITERES_ABSENCE_VISIBLE = ("preuve",)
+# s-216b (arbitration story:21.6 2026-11-22): fixed prior of an absent preuve, used as its factor
+PREUVE_A_PRIORI = 0.5
+# story 21.7 (arbitration story:21.7 2026-11-03, option A, AC9.2): `on` is refused while the
+# decision data is missing. Paths overridable by env (tests/CI); missing file = 0 (fail closed).
+RUNS = Path(__file__).resolve().parent / "runs.jsonl"
+# <project>/.claude/supervision/registre_lots.jsonl: in a fleet target, ITS OWN registry, written
+# by the exported scripts/registre_lots.py (decision 2026-11-26, option b).
+REGISTRE_LOTS = Path(__file__).resolve().parents[1] / "supervision" / "registre_lots.jsonl"
+SEUIL_LOTS_COMPARABLES = 20  # registre_lots.CIBLE_LOTS is imported from here
 _CHEMIN_ABSOLU_RE = re.compile(r"^(/|[a-z]:)")
 _MODELE_RE = re.compile(r"[a-z0-9._-]+")
 
@@ -107,6 +125,18 @@ def _clip(x) -> float:
     if not math.isfinite(x):
         return 0.0
     return min(1.0, max(0.0, x))
+
+
+def _absents(candidat) -> list:
+    """Criteria of CRITERES_ABSENCE_VISIBLE missing or None in `candidat` (story 21.6)."""
+    if not isinstance(candidat, dict):
+        return []
+    return [k for k in CRITERES_ABSENCE_VISIBLE if candidat.get(k) is None]
+
+
+def _facteur(candidat, k, absents) -> float:
+    """Clipped attraction factor; an absent preuve takes PREUVE_A_PRIORI (s-216b), not 0."""
+    return PREUVE_A_PRIORI if k in absents else _clip(candidat.get(k, 0))
 
 
 def _fini(x):
@@ -296,9 +326,12 @@ def score(candidat, contexte: dict | None = None, poids: dict | None = None,
               else filtre_dur(candidat, contexte, cap_mode))
     if raison:
         return {"eligible": False, "raison": raison, "total": None, "termes": {}}
+    # story 21.6 (option B): an absent (missing or None) preuve is NOT a proof of 0; the candidate
+    # is kept and the absence is exposed. s-216b: its factor is the prior PREUVE_A_PRIORI
+    absents = _absents(candidat)
     base = 1.0
     for k in ("priorite", "fit", "preuve", "reuse"):
-        base *= _clip(candidat.get(k, 0))
+        base *= _facteur(candidat, k, absents)
     base /= (p["eps"] + _clip(candidat.get("distance", 1))) ** p["rho"]
     attraction = base / (p["kappa"] + base)
     termes = {"attraction": attraction}
@@ -308,7 +341,8 @@ def score(candidat, contexte: dict | None = None, poids: dict | None = None,
     total = p["w_attr"] * attraction - sum(p[k] * termes[k] for k in PENALITES)
     if not math.isfinite(total):
         return {"eligible": False, "raison": "entree_non_finie", "total": None, "termes": {}}
-    return {"eligible": True, "raison": None, "total": total, "termes": termes}
+    return {"eligible": True, "raison": None, "total": total, "termes": termes,
+            "donnees_absentes": absents}
 
 
 def plafond(mode) -> int:
@@ -504,11 +538,14 @@ def actif_verifie() -> bool:
 class Classement(list):
     """Chosen candidates (descending score, name as tie-break) + `.exclusions`: one
     {"nom", "raison"} per excluded or abstained candidate, so an empty result is explained.
-    `.exclusions` is lost by slicing, sorted(), list() and `+` (they return plain lists)."""
+    `.exclusions` is lost by slicing, sorted(), list() and `+` (they return plain lists).
+    `.donnees_absentes` (s-216b): one {"nom", "donnees_absentes"} per returned candidate, same
+    order, empty list when nothing is absent; lost the same way as `.exclusions`."""
 
     def __init__(self, choix=(), exclusions=()):
         super().__init__(choix)
         self.exclusions = list(exclusions)
+        self.donnees_absentes = [{"nom": _nom(c), "donnees_absentes": _absents(c)} for c in self]
 
 
 def _nom(c) -> str:
@@ -552,14 +589,23 @@ def classer(candidats: list, contexte: dict | None = None, poids: dict | None = 
 def score_lineaire(candidat, contexte: dict | None = None, poids: dict | None = None,
                    cap_mode: int = PLAFOND_STANDARD) -> dict:
     """Linear witness (story 8.6): same hard filter (filtre_dur, reused, same cap_mode), same
-    POIDS_DEFAUT and same attraction as score(), but every penalty is linear (charge=0.9 counts
-    0.9, not 0.81)."""
+    POIDS_DEFAUT and same penalties as score(), but every penalty is linear (charge=0.9 counts
+    0.9, not 0.81) and, since story 21.5, the attraction is an equal-weight additive attraction,
+    not score()'s multiplicative base / (kappa + base): the mean of priorite, fit, preuve, reuse
+    and 1 - distance (each clipped to [0, 1], same defaults as score(): 0, distance 1, an absent
+    preuve PREUVE_A_PRIORI), inspired
+    by A_linear of GMAH_3_1 section 2.3 (which uses 3 variables weighted 0.34/0.33/0.33).
+    kappa, eps and rho do not enter it. Additive by design: an all-zero candidate with distance 0
+    still scores an attraction of 0.2. Shadow only: no decision path calls it."""
     contexte = _valider_contexte(contexte)
     p = valider_poids(poids)
     raison = filtre_dur(candidat, contexte, cap_mode)
     if raison:
         return {"eligible": False, "raison": raison, "total": None, "termes": {}}
-    termes = {"attraction": score(candidat, contexte, p, cap_mode)["termes"]["attraction"]}
+    absents = _absents(candidat)  # s-216b: same prior as score() for an absent preuve
+    facteurs = [_facteur(candidat, k, absents) for k in ("priorite", "fit", "preuve", "reuse")]
+    facteurs.append(1.0 - _clip(candidat.get("distance", 1)))
+    termes = {"attraction": sum(facteurs) / len(facteurs)}
     for k in PENALITES:
         termes[k] = _clip(candidat.get(k, 0))
     total = p["w_attr"] * termes["attraction"] - sum(p[k] * termes[k] for k in PENALITES)
@@ -591,7 +637,8 @@ def plafond_du_lot(contexte: dict | None) -> int:
 
 def comparer(candidats, contexte: dict | None = None, poids: dict | None = None) -> dict:
     """Read-only comparison (story 8.6): classic (input) order, gravitational order (score) and
-    linear order (score_lineaire), plus `exclus` as [nom, raison] pairs from filtre_dur.
+    linear order (score_lineaire), plus `exclus` as [nom, raison] pairs from filtre_dur and
+    `donnees_absentes` as one [nom, absent criteria] pair per candidate, in input order (s-216b).
     Never reads nor writes etat.json / trace.jsonl: the output is the same mode on or off.
     ARM CAP (story 9.6): the cap of a LOGGED lot is read from that lot's own context, never the
     current state. Mode cap = plafond_du_lot(contexte): 10 only when the context logged
@@ -620,7 +667,8 @@ def comparer(candidats, contexte: dict | None = None, poids: dict | None = None)
     lin, sous_l = _ordre(candidats, ctx, poids, score_lineaire, cap)
     return {"classique": [_nom(c) for c in candidats], "gravitationnel": grav, "lineaire": lin,
             "exclus": exclus, "sous_plancher": {"gravitationnel": sous_g, "lineaire": sous_l},
-            "plafond_source": "contexte"}
+            "plafond_source": "contexte",
+            "donnees_absentes": [[_nom(c), _absents(c)] for c in candidats]}
 
 
 def _comparer_cli(args: list) -> int:
@@ -977,6 +1025,61 @@ def _revoquer() -> None:
         f.write(json.dumps(ligne) + "\n")
 
 
+def _lignes_json(chemin: Path):
+    try:
+        with open(chemin, encoding="utf-8", errors="replace") as fh:
+            for ligne in fh:
+                try:
+                    obj = json.loads(ligne)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    yield obj
+    except OSError:
+        return
+
+
+def _entier(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def lot_comparable(x) -> bool:
+    """Comparable lot: non-empty str sha, int review_rounds >= 0, int tokens_facturables > 0.
+    SINGLE rule: scripts/registre_lots.py imports it from here (never the reverse)."""
+    if not isinstance(x, dict) or not isinstance(x.get("sha"), str) or not x["sha"]:
+        return False
+    rr, tok = x.get("review_rounds"), x.get("tokens_facturables")
+    return _entier(rr) and rr >= 0 and _entier(tok) and tok > 0
+
+
+def compter_lots_comparables(lignes) -> int:
+    """Distinct sha among comparable lots (a duplicated line never counts twice)."""
+    return len({x["sha"] for x in lignes if lot_comparable(x)})
+
+
+def _chemin_donnees(var: str, defaut: Path) -> Path:
+    """Env override honoured only under pytest (PYTEST_CURRENT_TEST): production reads the real file."""
+    if os.environ.get("PYTEST_CURRENT_TEST") and os.environ.get(var):
+        return Path(os.environ[var])
+    return defaut
+
+
+def criteres_activation() -> tuple[bool, str]:
+    """Story 21.7: (ok, reason). Needs >= 1 run carrying a non-empty `candidats` list and
+    >= SEUIL_LOTS_COMPARABLES distinct comparable lots."""
+    runs = _chemin_donnees("GMAH_RUNS_JSONL", RUNS)
+    registre = _chemin_donnees("GMAH_REGISTRE_LOTS", REGISTRE_LOTS)
+    n_cand = sum(1 for o in _lignes_json(runs)
+                 if isinstance(o.get("candidats"), list) and o["candidats"])
+    n_lots = compter_lots_comparables(_lignes_json(registre))
+    if n_cand == 0:
+        return False, f"activation criteria not met (AC9.2): 0 run with candidats in {runs}"
+    if n_lots < SEUIL_LOTS_COMPARABLES:
+        return False, (f"activation criteria not met (AC9.2): {n_lots}/{SEUIL_LOTS_COMPARABLES} "
+                       f"comparable lots in {registre}")
+    return True, f"{n_cand} run(s) with candidats, {n_lots} comparable lots"
+
+
 def _activer(cle: str, mode: str = "standard") -> int:
     """Critical section of `on` (called under the state lock): 0 = activated, 1 = refused."""
     try:
@@ -1034,6 +1137,10 @@ def main(argv=None) -> int:
         raison_cle = _cle_raison()
         if raison_cle:
             print(f"refused: {raison_cle}", file=sys.stderr)
+            return 1
+        ok, raison = criteres_activation()  # story 21.7: before the token is consumed
+        if not ok:
+            print(f"refused: {raison}", file=sys.stderr)
             return 1
         ok, raison = verifier_arbitrage(cle)
         if ok:
