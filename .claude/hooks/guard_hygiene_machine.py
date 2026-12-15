@@ -100,6 +100,11 @@ SOUS_CMD = re.compile(r"\$\(([^()]*)\)")
 SEPS = (";", "&&", "||", "|", "&", "\n", "\r", "{", "}", "(", ")")
 POSIX_SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
 PS_SHELLS = {"pwsh", "powershell"}
+# HO-3: pwsh/powershell flags that CONSUME the next word (it is their value, not the command)
+PS_OPTS_AVEC_VALEUR = {"-executionpolicy", "-ep", "-windowstyle", "-w", "-inputformat", "-if",
+                       "-outputformat", "-of", "-workingdirectory", "-wd", "-configurationname",
+                       "-config", "-settingsfile", "-custompipename", "-version", "-v"}
+PS_OPTS_SANS_COMMANDE = {"-file", "-f"}  # the rest are script ARGUMENTS: behaviour unchanged
 SHELLS = POSIX_SHELLS | PS_SHELLS | {"cmd"}
 MOTS_CLES = {"if", "elseif", "else", "while", "foreach", "for", "do", "try", "catch", "finally",
              "then", "&", ".", "sudo", "command", "exec", "call", "!"}
@@ -281,9 +286,13 @@ def _familles_base(mots: list, depth: int = 0) -> list:
     if w0 in SHELLS:
         if depth >= 4:
             return ["obfuscation"]
+        saute = False
         for i, brut in enumerate(mots[1:], 1):
-            nom, sep, reste = brut.partition(":") if w0 in PS_SHELLS else (brut, "", "")
+            nom, sep, reste = brut.partition(":") if w0 in PS_SHELLS and brut.startswith("-") else (brut, "", "")
             t = nom.lower()
+            if saute:  # value of the previous pwsh flag (-ExecutionPolicy Bypass)
+                saute = False
+                continue
             suite = ([reste] if sep and reste else []) + mots[i + 1:]  # -Command:corps
             # -EncodedCommand et ses abreviations (PowerShell seulement : `bash -e` est errexit)
             if w0 in PS_SHELLS and (t in ("-e", "-ec") or (len(t) >= 3
@@ -297,6 +306,13 @@ def _familles_base(mots: list, depth: int = 0) -> list:
             cmd_cmd = w0 == "cmd" and t in ("/c", "/k", "/r")
             if (ps_cmd or sh_cmd or cmd_cmd) and suite:
                 return toutes_familles(" ".join(suite), depth + 1)
+            if w0 in PS_SHELLS and not sep:  # HO-3: no -Command, the rest IS the command
+                if t in PS_OPTS_SANS_COMMANDE:
+                    return []
+                if t in PS_OPTS_AVEC_VALEUR:
+                    saute = True
+                elif not t.startswith("-"):
+                    return toutes_familles(" ".join(mots[i:]), depth + 1)
         return []
     if w0 in EVALUATION:
         return ["obfuscation"]

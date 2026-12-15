@@ -51,8 +51,10 @@ import os
 import re
 import sys
 
-HEREDOC = re.compile(r"<<-?\s*'?\"?(\w+)'?\"?[^\n]*\n.*?\n\1(?=\r?\n|$)", re.S)
-SEPARATEURS = re.compile(r"\s*(?:&&|\|\||;|\||\r?\n)\s*")
+HEREDOC = re.compile(r"<<-?\s*'?\"?(\w+)'?\"?([^\n]*)\n.*?\n\1(?=\r?\n|$)", re.S)
+# A lone `&` (bash background / PowerShell call operator) also starts a command; `&&`,
+# `2>&1`, `>&2`, `&>` do not (HO-1).
+SEPARATEURS = re.compile(r"\s*(?:&&|\|\||;|\||(?<![>&<])&(?![&>])|\r?\n)\s*")
 AFFECTATION = re.compile(r"^[A-Za-z_]\w*=")
 PYTHONS = {"py", "python", "python3", "python.exe", "py.exe"}
 LANCEURS_PS = {"pwsh", "pwsh.exe", "powershell", "powershell.exe", "&", ".", "-file"}
@@ -62,7 +64,8 @@ PURGES = {"stop-process", "taskkill", "pkill", "get-processusserveur"}
 def _strip_heredocs(cmd: str) -> str:
     """Le corps d'un heredoc est une DONNÉE (script, message de commit) : y lire
     « uvicorn » n'est pas lancer uvicorn."""
-    return HEREDOC.sub("<<HEREDOC", cmd)
+    # Only the BODY is data: the rest of the opening line (`<<EOF && cmd`) is kept (HO-2).
+    return HEREDOC.sub(lambda m: "<<HEREDOC" + m.group(2), cmd)
 
 
 def _mot(token: str) -> str:
@@ -72,9 +75,29 @@ def _mot(token: str) -> str:
     return t.lower()
 
 
+_ESPERLUETTE_SEULE = re.compile(r"(?<![>&<])&(?![&>])")
+_MASQUE = "\x00"
+
+
+def _masquer_esperluettes(cmd: str) -> str:
+    """Hide a lone `&` inside a CLOSED quoted string (`git commit -m "fix & npm start"`):
+    it is text, not a separator. An unclosed quote masks nothing (fail-closed)."""
+    sortie, i = [], 0
+    while i < len(cmd):
+        c = cmd[i]
+        fin = cmd.find(c, i + 1) if c in "\"'" else -1
+        if fin == -1:
+            sortie.append(c)
+            i += 1
+            continue
+        sortie.append(_ESPERLUETTE_SEULE.sub(_MASQUE, cmd[i:fin + 1]))
+        i = fin + 1
+    return "".join(sortie)
+
+
 def _segments(cmd: str):
-    for seg in SEPARATEURS.split(cmd):
-        seg = seg.strip().lstrip("(").strip()
+    for seg in SEPARATEURS.split(_masquer_esperluettes(cmd)):
+        seg = seg.replace(_MASQUE, "&").strip().lstrip("(").strip()
         if not seg:
             continue
         mots = seg.split()
@@ -148,9 +171,42 @@ def _pid_unique(w0: str, m: list) -> int | None:
     return None
 
 
+OPTIONS_PS_AVEC_VALEUR = {"-executionpolicy", "-ep", "-windowstyle", "-w", "-workingdirectory",
+                          "-wd", "-version", "-v", "-configurationname", "-configurationfile",
+                          "-inputformat", "-if", "-outputformat", "-of", "-settingsfile",
+                          "-custompipename"}
+OPTIONS_PY_AVEC_VALEUR = {"-x", "-w"}
+
+
+def _sans_options_ps(mots: list) -> list:
+    """Words of a powershell/pwsh invocation after its leading options (HO-1)."""
+    i = 1
+    while i < len(mots) and mots[i].startswith("-"):
+        i += 2 if mots[i].lower() in OPTIONS_PS_AVEC_VALEUR else 1
+    return mots[i:]
+
+
+def _python_sans_options(m: list) -> list:
+    """[w0, then] the interpreter args after its leading options, `-m` kept (HO-1:
+    `py -3 -m uvicorn`)."""
+    i = 1
+    while i < len(m) and m[i].startswith("-") and m[i] != "-m":
+        i += 2 if m[i] in OPTIONS_PY_AVEC_VALEUR else 1
+    return [m[0]] + m[i:]
+
+
 def _motif_segment(seg: str, mots: list) -> str | None:
     m = [_mot(t) for t in mots]
     w0 = m[0]
+    if w0 in LANCEURS_PS and w0 != "-file":
+        interne = mots[1:] if w0 in ("&", ".") else _sans_options_ps(mots)
+        while interne and _mot(interne[0]) in LANCEURS_PS and _mot(interne[0]) != "-file":
+            interne = (interne[1:] if _mot(interne[0]) in ("&", ".")
+                       else _sans_options_ps(interne))  # nested launchers; each pass strips a word
+        if interne and _mot(interne[0]) not in LANCEURS_PS:
+            motif = _motif_segment(" ".join(interne), interne)
+            if motif:
+                return motif
 
     # serveur-dev.ps1 en position de commande (& x.ps1 | pwsh x.ps1 | powershell -File x.ps1 | ./x.ps1)
     for t in m[:4]:
@@ -162,6 +218,7 @@ def _motif_segment(seg: str, mots: list) -> str | None:
             break
 
     if w0 in PYTHONS:
+        m = _python_sans_options(m)
         if len(m) >= 3 and m[1] == "-m":
             if m[2] in ("uvicorn", "gunicorn", "http.server"):
                 return "python -m " + m[2]

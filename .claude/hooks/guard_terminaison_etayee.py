@@ -105,7 +105,11 @@ SLOT = "sha de commit"
 # l'ancienne regle (marqueurs de PRETENTION), inchangee.
 AGENT_TYPES_SALLE_TRAVAIL = frozenset({"general-purpose"})
 
-_LIGNE_COMMIT = re.compile(r"^\s*COMMIT\s*:\s*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+# HO-7: tolerate markdown list markers / emphasis around the slot (`- COMMIT : x`,
+# `**COMMIT :** x`, `**COMMIT** : x`, `1. COMMIT : x`).
+_LIGNE_COMMIT = re.compile(
+    r"^[ \t>*_+-]*(?:\d+[.)][ \t]+)?COMMIT[ \t*_]*:[ \t*_]*(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE)
 _COMMIT_ABSENT = re.compile(r"^(?:aucun|neant|n[ée]ant|sans objet|rien)$", re.IGNORECASE)
 
 
@@ -185,9 +189,36 @@ def _sha_prouve(sha, depot):
     """Oracle git : le sha designe-t-il un commit REEL de ce depot ?"""
     try:
         acheve = _git_texte(["git", "-C", depot, "cat-file", "-e", sha + "^{commit}"], 10)
+        if acheve.returncode == 0:
+            return True
+        # HO-6: `cat-file -e` exits 128 both for a missing object AND for "not a git
+        # repository": only a reachable repository can say the sha does not exist.
+        if not _est_un_depot(depot):
+            return None  # oracle injoignable : on ne sait pas, on ne bloque pas
     except (OSError, subprocess.SubprocessError):
         return None  # git indisponible : on ne sait pas, on ne bloque pas
-    return acheve.returncode == 0
+    return False
+
+
+def _est_un_depot(depot):
+    """True si `git -C depot rev-parse --git-dir` reussit (depot git joignable)."""
+    try:
+        return _git_texte(["git", "-C", depot, "rev-parse", "--git-dir"], 10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+# HO-6: hub root = parent of `.claude/` that holds this hook (last-resort repository).
+_HUB = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _depot_resolu(depot):
+    """Payload cwd when it is a git repository, else CLAUDE_PROJECT_DIR, else the hub;
+    the original value when none is reachable (the oracle then answers None)."""
+    for candidat in (depot, os.environ.get("CLAUDE_PROJECT_DIR"), _HUB):
+        if candidat and os.path.isdir(candidat) and _est_un_depot(candidat):
+            return candidat
+    return depot
 
 
 def _lancement_borne():
@@ -876,6 +907,7 @@ def evaluer(data, depot):
         avertir_arriere_plan_non_lu(data)
     except Exception as exc:  # noqa: BLE001 - advisory, fail-open
         _NOTES.append("arriere-plan : controle non effectue (" + repr(exc) + ").")
+    depot = _depot_resolu(depot)  # HO-6: after the mutants check, which keeps the cwd
     if data.get("hook_event_name") == "Stop":
         return evaluer_progres_agent(data, depot)
 
@@ -906,7 +938,7 @@ def _verdict_salle_travail(data, depot, texte):
             "Le gabarit exige une ligne `COMMIT : <sha> | aucun` en fin de rendu "
             "pour une salle de travail. Rends-la explicitement."
         )
-    valeur = m.group(1).strip()
+    valeur = m.group(1).strip().strip("*_ \t")
     if _COMMIT_ABSENT.match(valeur):
         return 0, None
     sha = _SHA.search(valeur)

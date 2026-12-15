@@ -76,7 +76,8 @@ un **garde-fou syntaxique, pas une frontière** : elle refuse `Stop-Process`, `t
 Defender et toute commande lancée avec `--appliquer` (ou un préfixe que `argparse` lit comme lui),
 quel que soit le script, sauf consentement local daté (fichier
 `.claude/consentement_hygiene_machine.json`, posé par l'utilisateur et valable le jour même ; son
-champ `familles`, s'il est présent, borne la levée aux familles nommées, sinon toutes sont levées).
+champ `familles`, obligatoire (liste des familles levées ; absent, `[]` ou autre chose qu'une
+liste : rien n'est levé), borne la levée aux familles nommées).
 Ce fichier est le levier de l'utilisateur : elle refuse toute commande qui le cite, même
 avec un consentement. Elle laisse passer l'indirection, les alias, la concaténation par variable,
 les enveloppes (`env`, `nohup`, `xargs`, `find -delete`), WMI/CIM et une écriture indirecte du

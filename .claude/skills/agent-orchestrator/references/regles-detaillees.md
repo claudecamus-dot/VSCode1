@@ -215,7 +215,7 @@ comprendre (diagnostiquer, prouver), jamais à écrire.**
 ## Clauses obligatoires 1 à 9 (texte long)
 
 1. **Section `FAITS TRANSMIS`** — chaque chiffre porte la commande qui l'a produit, ou
-   « non vérifié ».
+   « non vérifié » (« NON VERIFIE » dans le brief ; § « Faits du brief vérifiés avant lancement »).
 2. **Ligne de sortie `FAITS DU BRIEF INFIRMÉS`** — jamais remplacée par une ligne d'entrée
    « vérifie mes faits » (placebo mesuré).
 3. **Cible énumérée, jamais décrite**, et le hors-périmètre explicite.
@@ -234,6 +234,15 @@ comprendre (diagnostiquer, prouver), jamais à écrire.**
    rouge ; un test vert sans mutation vue rouge n'est pas une preuve. Indicateur fixé
    avant : part des rapports d'exécutant citant une mutation vue rouge (base 2026-10-03 :
    0/5 Sonnet standard, 4/5 brief amélioré) et suites rejouées 5/5 contre 0/5.
+
+## Faits du brief vérifiés avant lancement
+
+Avant de lancer un conducteur, l'orchestrateur vérifie par UNE commande chaque fait qu'il met dans le brief
+(comptes, bases de référence comme le nombre C901, comptes de xfail, plafonds) et écrit la commande à côté du fait
+dans `FAITS TRANSMIS`. Un fait non vérifié est marqué « NON VERIFIE » dans le brief, jamais écrit comme acquis.
+Côté exécutant, l'étape 7 d'`executor-lot` (auto-contrôle final, R6) relit chaque chiffre et chaque prétention de
+couverture du texte rendu et la relie à une commande rejouée ; sans commande : « estimation non mesurée » ou retrait.
+Motif mesuré : des lots délégués ont eu besoin de plusieurs tours de correction pour des chiffres jamais exécutés.
 
 ## Table des budgets : prose
 
@@ -485,6 +494,8 @@ garde, hook, canon ou kit »). Le nombre de voix suit le risque du diff, pas sa 
 | **T1** | hook ordinaire, source du kit (skill, sous-agent, playbook, prompt), script | une voix (relecteur à contexte vierge, modèle différent de l'auteur) |
 | **T2** | hook de garde `guard_*`, `settings.json`, dispatcher, propagation flotte, porte de fusion (`livrer_lot.py`) | trois voix |
 
+**Palier = nature du diff, pas l'étiquette de la story ni la proportion de texte** : un lot est T1 (UNE voix) SEULEMENT si son diff ne touche AUCUN fichier T2. TOUT changement d'un fichier T2 (`guard_*`, `settings.json`, dispatcher, fichiers de propagation flotte, porte de fusion) impose T2, trois voix, quelle que soit la part de texte du diff ; un lot de texte pur hors T2 (ADR, lignes de statut, docs, commentaires) est T1 même si sa story est étiquetée T2.
+Classement des constats : chaque voix classe un constat `DEFAUT` (à corriger dans le lot) ou `BACKLOG` (écrit au rapport, aucun changement dans le lot) ; seuls les DEFAUT passent à l'unique passe de correction, les BACKLOG ne sont jamais re-relus.
 Le palier le plus haut touché par le diff l'emporte : T2 = trois voix SEULEMENT, tout le reste = salle `code-review-crew` SEULE, jamais les deux en série (arbitrage du 2026-11-06, AC19.13.2).
 **Garde `guard_*` touché (T2), AU HUB** : avant les trois voix, `py scripts/mutation_garde.py .claude/hooks/guard_<nom>.py --tests tests/test_guard_<nom>.py --json`
 (RQ-09, branché ici par la story 26.8 ; `--tests` répétable ; `--copy <chemin>` pour un fichier que les tests lisent hors `scripts/` et `.claude/hooks/`) : les survivants (ligne, opérateur)
@@ -493,7 +504,10 @@ vont dans le brief des voix, chacun fermé par un test ou justifié ; exit 2 (ba
 **3e tour sur le même lot** (AC19.13.3) : non-progrès, escalade à l'utilisateur ; les tours se comptent par lot avec le trailer `Review-rounds: N` du commit (aucun champ de plus) : 0 au premier commit, +1 à chaque commit qui suit une revue.
 Le comité augmenté (`comite-augmente`) ne s'ajoute pas à ces revues : il ne remplace que la salle de choix, jamais la revue de fin. Complément B (règle de charge, Argus) : les voix tournent **l'une après l'autre** (charge machine),
 **2 actives au plus** tant que `py scripts/sonde_sante_machine.py` est au-dessus de son seuil. Chaque brief de voix porte
-`BUDGET : 10 min` avec **verdict partiel obligatoire à 10 min**, et crée le
+`BUDGET : 45 min` (valeur unique de toute voix, référence
+`.claude/orchestration/prompts/review-voice.md` ; mesure du 2026-12-13 sur les lancements `bmad-revue` depuis le 2026-11-01 appariés
+dans `usage.jsonl`, n = 372 : médiane 7,8 min, p90 24,5 min, donc 38 % de dépassements à 10 min contre 2,4 % à 45 min)
+avec **verdict partiel obligatoire à 45 min**, et crée le
 parent de son `--basetemp` (`mkdir` de `C:/tmp/<lot>/`) avant tout pytest.
 
 **Seuils (D30, point 5)** : un seuil testé peut être relevé de **< 5 %** s'il est tracé dans `arbitrages.json`

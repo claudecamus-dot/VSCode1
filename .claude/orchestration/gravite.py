@@ -14,9 +14,15 @@ PREUVE_A_PRIORI (0.5), never 1 (an unproven candidate no longer outranks a measu
 `donnees_absentes` per candidate (comparer: [nom, criteria] pairs in input order; classer:
 Classement.donnees_absentes, one {"nom", "donnees_absentes"} per returned candidate).
 
-CLI: py .claude/orchestration/gravite.py on --arbitrage <key> | off | status | comparer <file.json>
+CLI: py .claude/orchestration/gravite.py on --arbitrage <key> | off | status | comparer <file.json> | cles
 `comparer` (story 8.6) is read-only: it prints classic / gravitational / linear orders as JSON and
 never touches etat.json or trace.jsonl (arm cap of a logged lot: see comparer.__doc__).
+`cles` (story 19.52) is read-only too: it lists the `claude-gmah*` key folders of the machine (GMAH_KEY_DIR
+else APPDATA; no argument): folder, probable project, jeton.key presence/size/date and FORMAT read from its
+header (dpapi | dpapi-invalide | clair | vide | absent | illisible | lien), never the key itself. Only the current project
+shows the 8-character prefix of its key fingerprint, and only if the key is readable. A plaintext key on
+Windows is flagged with `migrer-cle` (to run in the project that owns the key: it migrates only the key of the
+project it runs in); exit 0 either way (information, not a guard).
 Activation is locked behind a traced arbitration (G1-verrou): `on` needs the CONTENT KEY
 `<date>|<cible>|<first 12 hex of sha256(decision)>` of an entry of arbitrages.json whose cible is
 exactly `hub:gmah`, whose date is an ISO date not after today (UTC; a future date is refused as
@@ -58,6 +64,7 @@ import math
 import os
 import posixpath
 import re
+import stat
 import sys
 import time
 import unicodedata
@@ -786,10 +793,16 @@ def sous_dossier_cle() -> str:
     claude = next((a for a in Path(__file__).resolve().parents if a.name == ".claude"), None)
     if claude is None or (claude / "hooks" / "provenance_gmah.py").is_file():
         return "claude-gmah"
-    slug = "".join(c if c.isalnum() else "-" for c in claude.parent.name.lower()).strip("-")
+    return "claude-gmah-" + _slug_projet(claude.parent.name)
+
+
+def _slug_projet(nom: str) -> str:
+    """Slug of a project folder name as written in `claude-gmah-<slug>` (story 14.12; alnum, `-`
+    otherwise, 40 characters max). Shared by `sous_dossier_cle` and the `cles` listing (story 19.52)."""
+    slug = "".join(c if c.isalnum() else "-" for c in nom.lower()).strip("-")
     while "--" in slug:
         slug = slug.replace("--", "-")
-    return "claude-gmah-" + (slug[:40] or "projet")
+    return slug[:40] or "projet"
 
 
 def cle_hmac_chemin() -> Path | None:
@@ -846,6 +859,239 @@ def _cle_raison() -> str | None:
         return None  # absent key: the token check below refuses with its own message
     except OSError as exc:
         return f"key unusable ({exc})"
+
+
+# --- `cles` (story 19.52): READ-ONLY listing of the GMAH key folders of the machine ----------------
+# Reads folder names and the first bytes of each jeton.key (format detection by header, never decrypted
+# and never printed). Writes nothing, consumes no token. The only fingerprint shown is the 8-character
+# prefix of the CURRENT project's key, and only when `_cle.lire` (the path `status` already uses) succeeds.
+PREFIXE_CLES = "claude-gmah"
+ENTETE_DPAPI = bytes.fromhex("01000000d08c9ddf")  # DPAPI blob header, right after `_cle.MAGIE` in the file
+PROJET_HUB = "hub (ou copie/kit ancien)"  # bare `claude-gmah`: `sous_dossier_cle` gives it to the hub AND to any
+PROJET_INCONNU = "inconnu"                # copy/target older than story 14.12 found outside a `.claude` tree
+
+
+def _casse_ignoree() -> bool:
+    """NTFS ignores case in folder names (`Claude-GMAH-X` opens the folder `claude-gmah-x`), so on Windows names
+    are compared casefolded; elsewhere the comparison stays exact."""
+    return os.name == "nt"
+
+
+def _norm_nom(nom: str) -> str:
+    return nom.casefold() if _casse_ignoree() else nom
+
+
+def _base_cles() -> Path | None:
+    """Folder holding the `claude-gmah*` key folders: GMAH_KEY_DIR else APPDATA, same fail-closed rules as
+    `cle_hmac_chemin` (unset/empty, relative, or inside the protected `.claude` tree -> None).
+    KEEP IN SYNC with cle_hmac_chemin."""
+    try:
+        brut = os.environ.get("GMAH_KEY_DIR") or os.environ.get("APPDATA")
+        if not brut:
+            return None
+        base = Path(brut)
+        if not base.is_absolute():
+            return None
+        base = base.resolve()
+        protege = next((a for a in Path(__file__).resolve().parents if a.name == ".claude"), None)
+        if protege is not None and (base == protege or protege in base.parents):
+            return None
+        return base
+    except (RuntimeError, OSError, ValueError, KeyError):
+        return None
+
+
+def _projets_freres() -> list:
+    """Names of the sibling folders of this repository (children of its parent): the candidates a
+    `claude-gmah-<slug>` folder is matched against. [] when unknown."""
+    claude = next((a for a in Path(__file__).resolve().parents if a.name == ".claude"), None)
+    if claude is None:
+        return []
+    try:
+        with os.scandir(claude.parent.parent) as it:
+            return sorted(e.name for e in it if e.is_dir())
+    except OSError:
+        return []
+
+
+def _projet_probable(dossier: str, freres: list) -> str:
+    nom = _norm_nom(dossier)
+    if nom == PREFIXE_CLES:
+        return PROJET_HUB  # `sous_dossier_cle`: the hub is the only project without a slug (see PROJET_HUB)
+    if nom.startswith(PREFIXE_CLES + "-"):
+        slug = nom[len(PREFIXE_CLES) + 1:]
+        trouves = sorted(f for f in freres if _norm_nom(_slug_projet(f)) == slug)
+        if trouves:
+            return ", ".join(trouves)
+    return PROJET_INCONNU
+
+
+def _est_lien(p) -> bool:
+    """Symlink or Windows junction: such an entry is listed but never followed. Without `os.path.isjunction`
+    (Python < 3.12: a junction is neither `islink` nor a followed-symlink `DirEntry`) the Windows reparse-point
+    attribute is read instead: broader (any reparse point), so it errs on the side of not following."""
+    try:
+        if os.path.islink(p):
+            return True
+        isjunction = getattr(os.path, "isjunction", None)
+        if isjunction is not None:
+            return bool(isjunction(p))
+        return bool(getattr(os.lstat(p), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except OSError:
+        return False
+
+
+def _nom_sur(nom: str) -> str:
+    """A name safe to print on one line: control and non-printable characters are escaped."""
+    return "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii") for c in nom)
+
+
+def _date_modif(ts) -> str:
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return "?"
+
+
+def _format_entete(tete: bytes) -> str:
+    """Key file format from its first bytes only (no decryption): `vide`, `dpapi` (`_cle.MAGIE` then a
+    DPAPI blob header), `dpapi-invalide` (marker without a blob header), else `clair`: a file without the
+    marker is what `_cle.lire` / `_cle.est_clair` read as a legacy raw key."""
+    if not tete:
+        return "vide"
+    if tete.startswith(_cle.MAGIE):
+        return "dpapi" if tete[len(_cle.MAGIE):].startswith(ENTETE_DPAPI) else "dpapi-invalide"
+    return "clair"
+
+
+def _inspecter_jeton(d: Path) -> dict:
+    p = d / "jeton.key"
+    res = {"jeton": "present", "taille": None, "modifie": None, "format": "illisible", "raison": None}
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        res.update(jeton="absent", format="absent")
+        return res
+    except OSError as exc:
+        res["raison"] = exc.strerror or type(exc).__name__
+        return res
+    if _est_lien(p):
+        res.update(format="lien", raison="lien non suivi")
+        return res
+    if not stat.S_ISREG(st.st_mode):  # a directory, a pipe...: never opened (a pipe would block)
+        res["raison"] = "jeton.key n'est pas un fichier regulier"
+        return res
+    res.update(taille=st.st_size, modifie=st.st_mtime)
+    try:
+        with open(p, "rb") as f:
+            tete = f.read(len(_cle.MAGIE) + len(ENTETE_DPAPI))
+    except OSError as exc:
+        res["raison"] = exc.strerror or type(exc).__name__
+        return res
+    res["format"] = _format_entete(tete)
+    return res
+
+
+def lister_cles(base: Path, courant: str, freres: list) -> list:
+    """One dict per `claude-gmah*` sub-folder of `base`, sorted by name; plain files are ignored and
+    links are listed but not followed. Only the folder named `courant` gets a fingerprint."""
+    with os.scandir(base) as it:
+        entrees = [e for e in it if _norm_nom(e.name).startswith(PREFIXE_CLES)]
+    lignes = []
+    for e in sorted(entrees, key=lambda e: (e.name.casefold(), e.name)):
+        chemin = Path(e.path)
+        if _est_lien(chemin):
+            info = {"jeton": "-", "taille": None, "modifie": None, "format": "lien", "raison": "lien non suivi"}
+        elif _est_dossier_reel(e):
+            info = _inspecter_jeton(chemin)
+        else:
+            continue
+        projet = _projet_probable(e.name, freres)
+        est_courant = _norm_nom(e.name) == _norm_nom(courant)
+        empreinte = _empreinte_courante(chemin) if est_courant and info["format"] in ("clair", "dpapi") else None
+        lignes.append({"dossier": e.name, "projet": projet, "jeton": info["jeton"], "taille": info["taille"],
+                       "modifie": info["modifie"], "format": info["format"], "empreinte": empreinte,
+                       "notes": _notes_cle(est_courant, projet, info)})
+    return lignes
+
+
+def _est_dossier_reel(e) -> bool:
+    try:
+        return e.is_dir(follow_symlinks=False)
+    except OSError:
+        return False
+
+
+def _empreinte_courante(dossier: Path) -> str | None:
+    """8-character fingerprint prefix of the CURRENT project's key through `_cle.lire` (the path `status`
+    uses); None when the read fails (corrupted blob, other account, empty file...)."""
+    try:
+        return empreinte_cle(_cle.lire(dossier / "jeton.key"))[:8]
+    except OSError:
+        return None
+
+
+def _notes_cle(est_courant: bool, projet: str, info: dict) -> list:
+    notes = ["courant"] if est_courant else []
+    if info["format"] == "clair" and _cle.WINDOWS:  # outside Windows a plaintext key is the normal format
+        # `migrer-cle` only migrates the key of the project it runs in (`sous_dossier_cle()`): say where
+        if est_courant:
+            ou = "dans ce projet"
+        elif projet == PROJET_INCONNU:
+            ou = "dans le projet proprietaire"
+        else:
+            ou = f"dans {projet}"
+        debut = "projet inconnu : " if not est_courant and projet == PROJET_INCONNU else ""
+        notes.append(f"clair non migre : {debut}lancer `py .claude/orchestration/gravite.py migrer-cle` {ou}")
+    if info["format"] == "dpapi-invalide":
+        notes.append("marqueur DPAPI sans en-tete de blob attendu")
+    if info["raison"]:
+        notes.append(info["raison"])
+    return notes
+
+
+def rendre_cles(base: Path, lignes: list) -> str:
+    """Tabular text, one folder per line (already sorted by `lister_cles`)."""
+    haut = [f"cles GMAH (lecture seule) : {_nom_sur(str(base))}"]
+    if not lignes:
+        return "\n".join(haut + [f"aucun dossier {PREFIXE_CLES}* dans cette base"]) + "\n"
+    cols = ("dossier", "projet", "jeton.key", "taille", "modifie", "format", "empreinte", "note")
+    rangees = [[_nom_sur(x["dossier"]), _nom_sur(x["projet"]), x["jeton"],
+                "-" if x["taille"] is None else str(x["taille"]),
+                "-" if x["modifie"] is None else _date_modif(x["modifie"]),
+                x["format"], x["empreinte"] or "-", _nom_sur("; ".join(x["notes"])) or "-"] for x in lignes]
+    largeurs = [max(len(c), *(len(r[i]) for r in rangees)) for i, c in enumerate(cols)]
+    out = haut + ["  ".join(v.ljust(largeurs[i]) for i, v in enumerate(r)).rstrip() for r in [list(cols)] + rangees]
+    a_migrer = sum(1 for x in lignes if x["format"] == "clair" and _cle.WINDOWS)
+    out.append(f"{len(lignes)} dossier(s)" + (f", {a_migrer} cle(s) en clair a migrer" if a_migrer else ""))
+    return "\n".join(out) + "\n"
+
+
+def _ecrire_sortie(texte: str) -> None:
+    """Print without ever crashing on a name the console encoding cannot represent (escaped instead)."""
+    enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        texte = texte.encode(enc, "backslashreplace").decode(enc)
+    except LookupError:
+        pass
+    sys.stdout.write(texte)
+
+
+def _cles_cli(args: list) -> int:
+    if args:
+        return _usage("usage: gravite.py cles (no argument; read-only listing of the GMAH key folders)")
+    base = _base_cles()
+    if base is None:
+        print("refused: no safe key location (GMAH_KEY_DIR/APPDATA unset, empty, relative or inside .claude)",
+              file=sys.stderr)
+        return 1
+    try:
+        lignes = lister_cles(base, sous_dossier_cle(), _projets_freres())
+    except OSError as exc:
+        print(f"refused: cannot list {base} ({exc})", file=sys.stderr)
+        return 1
+    _ecrire_sortie(rendre_cles(base, lignes))
+    return 0
 
 
 def signature_etat(cle_hmac: bytes, e: dict) -> str:
@@ -987,7 +1233,7 @@ def _consommer_sous_verrou(cle: str, maintenant: datetime, type_jeton: str = "ad
     return False, raison
 
 
-def _usage(msg: str = "usage: gravite.py on --arbitrage <key> | off | status") -> int:
+def _usage(msg: str = "usage: gravite.py on --arbitrage <key> | off | status | cles") -> int:
     print(msg, file=sys.stderr)
     return 2
 
@@ -1118,6 +1364,8 @@ def main(argv=None) -> int:
     args = list(argv[1:])
     if cmd == "comparer":
         return _comparer_cli(args)
+    if cmd == "cles":  # story 19.52: read-only listing of the GMAH key folders of the machine
+        return _cles_cli(args)
     if cmd == "migrer-cle":  # story 14.11: wrap the plaintext key in DPAPI, same bytes
         p = cle_hmac_chemin()
         if args or p is None:

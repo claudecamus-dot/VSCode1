@@ -141,7 +141,8 @@ def lignes(type_agent, hints):
         if not isinstance(e, dict):
             continue
         cible = assainir(e.get("cible"), 120)
-        if cible and (cible == type_agent or cible.startswith(type_agent + " (")):
+        if cible and (cible == type_agent or cible.startswith(type_agent + " (")
+                      or cible.startswith(type_agent + ":")):
             prud.append(assainir(f"Prudence routing-hints ({cible}) : "
                                  f"{assainir(e.get('raison'))} - brief autoportant, "
                                  "verification reelle exigee avant de rendre."))

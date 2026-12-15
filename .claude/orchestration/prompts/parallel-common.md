@@ -59,7 +59,7 @@ your partition, SendMessage `main` BEFORE touching it — asking costs less than
   (or `- path` bullets right under it): no parenthesis, no prose, no `et rien d'autre` (prose becomes
   phantom lock keys in `guard_perimetres_actifs`; one writer per perimeter). A read-only agent writes
   `PERIMETRE ECRIT: aucun`. Exclusions go on their own distinct line `EXCLUS:`, never on the label line.
-- NON-MODIFICATION DIRECTIVES: a paragraph that says `ne modifie pas`, `ne touche pas`, `n'ecrase pas`,
+- NON-MODIFICATION DIRECTIVES: a paragraph that says `ne modifie pas`, `ne touche pas`, `ne l'ecrase pas`,
   `ne remplace pas`, `ne supprime pas` or `garder tel quel`, or that hedges a path (`probablement`,
   `a verifier`, `a confirmer`), must carry in the SAME paragraph a replayable source: a
   `file:line`, `MANIFESTE.json`, or a command between backticks such as `grep -n "x" file.py`
@@ -74,7 +74,7 @@ Repo: `{{repo_path}}` (Windows, `py`, branch {{branch}}). {{n_executors}} execut
 User mandate (verbatim): « {{mandate_verbatim}} ». {{delegation}} Push EXCLUDED.
 Vérifier `git log --oneline -1` = {{base_sha}} avant tout travail. basetemp : `--basetemp C:/tmp/<lot>/{{short_dir}}` (one folder per lot, see scripts/tmp_lot.py).
 EFFORT ATTENDU : {{effort}} (fait simple : 1 agent, 3-10 appels ; comparaison : 2-4 sous-agents ; recherche complexe : 10+)
-FAITS TRANSMIS (each with its command, or the label « non vérifié »):
+FAITS TRANSMIS = FAITS VERIFIES le <date> par <command> (each fact with its command and the date it ran, or « NON VERIFIE »; re-run it before relying):
 {{facts}}
 Partitions: {{partitions}}.
 CIBLE ÉNUMÉRÉE: {{target_enumerated}} — OUT of scope: {{out_of_scope}}.

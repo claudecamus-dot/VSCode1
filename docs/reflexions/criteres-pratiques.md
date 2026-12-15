@@ -135,7 +135,7 @@ RÉELS sur le livrable) + les caractéristiques qualité ISO 25010 comme axes de
 
 | Garde-fou livré avec son test → **mutation de sa propre source**, au moins un mutant tué, documenté dans le commit | ⬜ — **non outillable par le scan, et c'est définitif** : la mutation exige une EXÉCUTION, aucune lecture à froid ne peut la constater. Critère de **revue** : inscrit comme étape de la skill `revue-increment` (§ 3) le 2026-09-19, relisible après coup par le marqueur « mutant tué » dans les notes de run. Motif : 4 gardes vertes et contournables le 2026-09-09, 6 gardes vertes par construction le 2026-09-19 |
 
-**Couverture du hub, mesure du 2026-11-26 (story 24.4) — PARTIELLE : 37 %, puis 45 % avec le lot 4 (ci-dessous).**
+**Couverture du hub (story 24.4) — dernière mesure du 2026-12-13 : PARTIELLE 89,30 % (lot L0, ci-dessous) ; mesures du 2026-11-26 : 37 %, puis 45 % avec le lot 4.**
 Méthode : `tests/test_*.py` triés (674 fichiers) en 14 lots contigus de 49 fichiers, chacun lancé depuis le
 worktree par `COVERAGE_FILE=… py -m pytest <fichiers> -q -p no:cacheprovider --cov=scripts
 --cov=.claude/dispositif/canon --cov-append --cov-report= --basetemp C:/tmp/cov244/bt<N>`, puis
@@ -166,12 +166,53 @@ Fusion des données lots 1-3 (chemins `C:\tmp\w41-244\` remappés vers le worktr
 `test_deck_dispositif_chiffres_story_1516.py::test_committed_deck_is_single_dated_file_and_python_count_matches_disk`,
 `test_derive_bloquante_et_carte.py::test_carte_json_publiee_est_a_jour`.
 
-**Plan diff-cover (rien n'est branché, à relire).** Point d'appel : la CI, après le 2026-12-01,
-avec `diff-cover coverage.xml --compare-branch=origin/main --fail-under=80` (seuil proposé : 80 % des
-lignes modifiées), une fois `--no-cov` retiré d'un runner pour produire `coverage.xml`. Porte de push locale
-écartée : un seul lot de 49 fichiers prend 24 à 29 min sous couverture, soit environ 5 h 30 en série pour la suite
-(estimation tirée des 3 lots mesurés). `diff-cover` n'est pas installé sur le poste (vérifié par
-`py -c "import diff_cover"` → `ModuleNotFoundError`).
+**Mise à jour du 2026-12-13 (lot L0, story 24.4) — PARTIELLE : 89,30 %, contre 70,94 % avant le lot.**
+Mesure refaite sur le worktree détaché `C:/tmp/w-cov` (main @ `fd520bc7`), avec `.claude/hooks` en plus de `scripts` et du
+canon (`C:/tmp/cov/l0.coveragerc` : `source` = `scripts`, `.claude/dispositif/canon`, `.claude/hooks`) et les sous-processus
+tracés par `COVERAGE_PROCESS_START` + `sitecustomize` (`coverage.process_startup()`, dossier `C:/tmp/cov/pth`). Chaque job :
+`py -m coverage run --rcfile=C:/tmp/cov/l0.coveragerc -m pytest tests/<fichiers> -q -p no:cacheprovider --basetemp …`
+(`-m "not slow"` pour les lots) avec `COVERAGE_FILE=C:/tmp/cov/jobs/<job>/.coverage`, piloté par `C:/tmp/cov/driver_l0.py`
+sur 2 flux : 34 lots « sub » (`C:/tmp/cov/jobs/sub01` à `sub34` : fichiers non lents qui lancent un sous-processus, 10 par
+lot) et 127 jobs d'un fichier lent. « Avant » = 59 lots de 15 fichiers `-m "not slow"` sans traçage des sous-processus (`C:/tmp/cov/base.cov`, environ
+70 min en mur d'après `C:/tmp/cov/stream0.log` et `stream1.log`). Chiffre : `py C:/tmp/cov/analyse_l0.py`, rejoué le
+2026-12-13 sur une copie aux sorties redirigées (`C:/tmp/s-244/analyse_l0_copie.py`, sortie identique à
+`C:/tmp/cov/analyse_out.txt` hors en-tête) → `TOTAL 71639 lignes, 7663 manquantes, 89,30 %`. Par ensemble : `scripts/`
+202 fichiers 90,9 % (76,0 % avant), canon 7 fichiers 88,4 % (79,0 %), hooks 46 fichiers 83,3 % (47,7 %) ; **hors hooks,
+périmètre de la commande de l'AC24.4.1 : 90,67 % (76,25 % avant)**, par `py -I C:/tmp/s-244/part_scripts_canon.py`.
+Tests : 59 lots non lents, 17 341 passés et 12 échoués ; jobs lents, 6 696 passés, 117 échoués et 5 en erreur
+(`py -I C:/tmp/s-244/compte_tests.py`, somme des dernières lignes de synthèse).
+**Réserves, donc PARTIELLE** :
+1. Lents : 125 des 127 fichiers mesurés. `test_rejouer_suites.py` et `test_tmp_lot_s152.py` n'ont jamais tourné (arrêt par
+   `C:/tmp/cov/STOP`) ; `test_export_agentic.py` a fini sur un Timeout pytest (`rc=1`, 308 s dans `l0-stream1.log`), donc
+   compté mesuré mais incomplet.
+2. Deux fichiers restent à 0 % : `scripts/figs_art8.py` (92 lignes) et `scripts/pptx_props.py` (38 lignes).
+3. Suite non verte : un test qui échoue contribue quand même ses lignes. Les 117 échecs lents sont surtout
+   `test_guard_destructive_arbre_travail` (104) et `test_guard_service` (9), vus sous couverture et non classés (artefact
+   d'environnement ou réel). Le classement des rouges des lots non lents est dans `C:/tmp/cov/rapport-L0.md` partie A (8 tests
+   corrigés par 4 commits sur la branche `s-covfix`, non fusionnée).
+4. Fusion : `C:/tmp/cov/analyse_out.txt` indique « 160 parts » puis « Combined 149 files, skipped 11 » ; les 11 parts écartées ne sont pas expliquées ni identifiées par ce lot (non investigué : l'écart peut retirer des lignes de la mesure).
+5. Périmètre de test différent de la CI : la mesure combine `-m "not slow"` (59 lots) et des jobs lents, alors que `ci.yml` (ligne 126) lance `-m "not etat_reel"` ; les ensembles de tests ne sont donc pas les mêmes et 89,30 % n'est pas le chiffre que verrait la CI.
+6. Mesuré sur `fd520bc7`, pas sur le HEAD de main du jour ; les numéros de ligne sont ceux de ce commit.
+7. Non comparable au 45 % du 2026-11-26 (plancher, lots 1-4 sur 14) ni au 75 % du 2026-09-01 (autre périmètre, autre méthode).
+8. L'AC24.4.1 n'est pas tenu à la lettre : `py -m pytest tests/ -q --cov=scripts --cov=.claude/dispositif/canon` n'a pas
+   tourné d'un bloc (`rejouer_suites.py` et `file_nonreg.py` forcent `--no-cov`), et la suite n'était pas verte.
+Plus grosses manquantes : `scan_transcripts.py` 371, `scan_projets.py` 368, `point_du_jour.py` 184, `log_run.py` 177 lignes.
+Les outils de mesure vivent sous `C:/tmp/cov` (non versionnés) : à reprendre dans le dépôt avant toute mesure suivante.
+
+**Plan diff-cover (rien n'est branché, à relire ; relu contre l'état réel le 2026-12-13).** Point d'appel : le job `test` de
+`.github/workflows/ci.yml`. Il produit déjà `coverage.xml` (étape « Tests (pytest + couverture) » avec
+`--cov-report=xml:coverage.xml`, puis « Verifier que coverage.xml existe ») et clone l'historique complet
+(`fetch-depth: 0`) ; l'ancienne condition « une fois `--no-cov` retiré d'un runner » est donc périmée (`grep -n "no-cov"
+.github/workflows/ci.yml` : aucune occurrence). Étape proposée juste après : `diff-cover coverage.xml
+--compare-branch=origin/main --fail-under=80` (seuil proposé : 80 % des lignes modifiées, le même que la porte « code
+neuf » de `docs/sonarqube-porte-80.md`). Limite : le `coverage.xml` de la CI ne couvre que `scripts` et
+`.claude/dispositif/canon` (`--cov=` de la ligne de test), pas `.claude/hooks` ; les lignes modifiées d'un hook
+échapperaient au contrôle tant que `--cov=.claude/hooks` n'y est pas ajouté, et les hooks sont surtout testés en
+sous-processus, invisibles de `coverage.py` sans `COVERAGE_PROCESS_START` (absent de `ci.yml`, `grep` vide). Porte de push locale écartée : un lot de 49
+fichiers prend 24 à 29 min sous couverture (mesure du 2026-11-26) et la mesure du 2026-12-13 a duré environ 70 min en mur
+pour les seuls 59 lots non lents, hors fichiers lents (`test_entretien_poste.py` 31 min 49 s, `test_livrer_lot.py` 19 min
+34 s dans les journaux de flux). `diff-cover` n'est pas installé sur le poste (revérifié le 2026-12-13 par
+`py -c "import diff_cover"` → `ModuleNotFoundError`). Rien n'est ajouté ici : ni dépendance, ni étape de workflow.
 
 **Écarts à outiller** : part unitaire/intégration/e2e (forme de la pyramide), couverture
 du chemin critique identifié par projet, tendance de couverture (snapshots).
