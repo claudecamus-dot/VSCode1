@@ -102,8 +102,8 @@ rendu en 8-11 min chacune (notifications à 483 s, 582 s, 649 s, 699 s).
 - **(e) Nombre de voix de revue selon le palier du diff (D30, 2026-11-02).** T0 (tests et
   textes) : aucune voix ; T1 (hook ordinaire, source du kit, script) : une voix ;
   T2 (garde `guard_*`, `settings.json`, dispatcher, propagation flotte, porte de fusion) :
-  trois voix, en série, 2 actives au plus sous charge, `BUDGET : 10 min` chacune avec
-  verdict partiel obligatoire. Remplace « 3 voix pour tout garde/hook/canon/kit » du
+  trois voix, en série, 2 actives au plus sous charge, `BUDGET : 45 min` chacune (valeur unique,
+  `.claude/orchestration/prompts/review-voice.md`) avec verdict partiel obligatoire. Remplace « 3 voix pour tout garde/hook/canon/kit » du
   2026-10-24 : [regles-detaillees](regles-detaillees.md) § « Revue graduée (D30) ».
 
 **Désaccord de salle : tour 2 obligatoire, jamais arbitré par la session** (adopté par

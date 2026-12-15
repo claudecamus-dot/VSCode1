@@ -31,6 +31,13 @@ executor behaves and writes exactly as before; slot K >= 2 uses executer-K.lock 
 heartbeat-K.json. A job is claimed under the queue lock (never twice), `executeur_vivant` is
 true when ANY slot lives, and an executor re-queues only the `en-cours` jobs whose pid is dead
 (never the job of a live executor). Every slot shares the same machine-wide PLAFOND_PYTEST.
+
+Job states: en-attente, en-cours, ok, echec, annule and, since lot l9 (finding
+file_nonreg:job-ok-tolere-un-rouge), ok-avec-rouge-tolere: exit code 0 only because every red
+the job saw is a red of main (story 28.38). It is never green: `est_vert(job)` is the one
+definition of green for ledgers and consumers, `etat` shows the state (a job finished `ok`
+with `rouges_main` before the state existed is shown the same way, `statut_effectif`; the
+queue file is never rewritten), `exit_code` stays 0 and `exit_code_pytest` holds pytest's code.
 """
 
 import argparse
@@ -228,7 +235,38 @@ def ajouter(lot, worktree, suites, racine=None):
 
 ATTENTE = "en-attente"
 ANNULE = "annule"
+OK = "ok"
+# finding file_nonreg:job-ok-tolere-un-rouge (lot l9, 2026-12-14): a job whose exit code is 0
+# only because every red it saw is a red of main (« préexistant sur main », « rouge connu de
+# main ») ends in this distinct state, never `ok`: two jobs of the lot-6 ledger were counted
+# green that way while their red was still red. `exit_code` stays 0 (readers of the code are
+# unchanged), `exit_code_pytest` keeps pytest's own code.
+OK_AVEC_ROUGE_TOLERE = "ok-avec-rouge-tolere"
 CODE_DOUBLON = 4  # CLI exit code of `ajouter` refusing a job identical to a pending one
+
+
+def statut_effectif(job):
+    """The state a reader must use for a job. A job finished as `ok` that carries tolerated
+    reds of main (`rouges_main`: every job written before OK_AVEC_ROUGE_TOLERE existed) reads as
+    OK_AVEC_ROUGE_TOLERE. A pure read: the queue file is never rewritten."""
+    statut = job.get("statut")
+    if statut == OK and job.get("rouges_main"):
+        return OK_AVEC_ROUGE_TOLERE
+    return statut
+
+
+def est_vert(job):
+    """The one definition of a green job for ledgers and consumers: finished `ok` and no red
+    of main tolerated. An `ok-avec-rouge-tolere` job is never green."""
+    return statut_effectif(job) == OK
+
+
+def _statut_final(code, job):
+    """Status written when a job ends: `echec` unless code 0, then OK_AVEC_ROUGE_TOLERE when
+    reds of main were tolerated to reach it."""
+    if code != 0:
+        return "echec"
+    return OK_AVEC_ROUGE_TOLERE if job.get("rouges_main") else OK
 
 
 def _norm_worktree(chemin):
@@ -1680,10 +1718,12 @@ def _ecrire_resultat(job, dossier, code, codes, resumes, echecs, sortie_path, si
                      inexplique=False):
     """resultat.txt: reds of the lot as FAILED lines, reds of main by class (AC28.38.1/2).
     A job whose only failures are reds of main (same failure signature) is not red for the
-    lot: exit code 0, pytest's own code kept in `exit_code_pytest`. Never when a red is not
-    explained by a nodeid (`inexplique`, review fix-2838 P1-2) or a chunk ended with another
-    code than 0/1."""
+    lot: exit code 0, pytest's own code kept in `exit_code_pytest`, and a line naming the
+    state OK_AVEC_ROUGE_TOLERE before `exit_code=` (the job is not green, lot l9). Never when a
+    red is not explained by a nodeid (`inexplique`, review fix-2838 P1-2) or a chunk ended with
+    another code than 0/1."""
     du_lot, du_main, autres = classer_rouges(job, dossier, echecs, signatures)
+    tolere = False
     if du_main:
         job["rouges_main"] = [{"nodeid": n, "classe": c, "commit": s, "signature": g}
                               for n, c, s, g in du_main]
@@ -1692,6 +1732,7 @@ def _ecrire_resultat(job, dossier, code, codes, resumes, echecs, sortie_path, si
                                         "red chunk without failure line): red for the lot")
         elif code == 1 and not du_lot and all(c in (0, 1) for c in codes):
             job["exit_code_pytest"], code = code, 0
+            tolere = True
             _ecrire_sortie(sortie_path, "every red is a red of main: not red for the lot")
     with open(os.path.join(dossier, "resultat.txt"), "w", encoding="utf-8") as f:
         for r in resumes:
@@ -1702,6 +1743,9 @@ def _ecrire_resultat(job, dossier, code, codes, resumes, echecs, sortie_path, si
             f.write(f"{AUTRE_SIGNATURE} : {n} (lot : {sig_lot} ; main : {sig_main})\n")
         for n, classe, sha, _sig in du_main:
             f.write(f"{classe} : {n} (main {sha[:10]})\n")
+        if tolere:
+            f.write(f"{OK_AVEC_ROUGE_TOLERE} : {len(du_main)} rouge(s) de main toleres (pytest "
+                    f"code {job['exit_code_pytest']}), le job n'est PAS vert\n")
         f.write(f"exit_code={code}\n")
     return code
 
@@ -1777,8 +1821,7 @@ def _executer_pris(job):
         code, erreur = -3, f"{type(e).__name__}: {e}"
         _ecrire_crash(job, erreur)
     champs = {"erreur": erreur} if erreur else {}
-    _maj(job["id"], statut="ok" if code == 0 else "echec", exit_code=code, **_trace(job),
-         **champs)
+    _maj(job["id"], statut=_statut_final(code, job), exit_code=code, **_trace(job), **champs)
     return 1
 
 
@@ -1867,7 +1910,11 @@ def rapport_budget(lot, suites, racine=None, plafond=None):
 
 
 def etat(lot=None):
-    return [j for j in charger() if lot is None or j["lot"] == lot]
+    """The jobs (one lot's, or all), each with its effective state (statut_effectif): copies,
+    the queue file keeps what it was written (jobs finished `ok` before OK_AVEC_ROUGE_TOLERE
+    existed are shown as tolerated, never rewritten)."""
+    return [dict(j, statut=statut_effectif(j)) for j in charger()
+            if lot is None or j["lot"] == lot]
 
 
 def main(argv=None):

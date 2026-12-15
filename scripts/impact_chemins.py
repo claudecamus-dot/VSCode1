@@ -899,7 +899,7 @@ def _est_suite(chemin):
     return chemin.startswith("tests/") and nom.startswith("test_") and nom.endswith(".py")
 
 
-_FRERES = {}  # {file name: loaded module or None}, one process
+_FRERES: dict[str, object] = {}  # {file name: loaded module or None}, one process
 
 
 def _charger_frere(nom):

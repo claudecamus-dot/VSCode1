@@ -17,7 +17,7 @@ description d'intention. Les gestes exacts :
   Chaque sous-agent part avec un contexte VIERGE : son prompt
   doit être un **brief autoportant** — chemins absolus, exigence vérifiable, format
   de réponse attendu (« données brutes », pas de prose), et le rappel qu'il rend un
-  RÉSULTAT (son texte final), pas un message à l'utilisateur. Et dès que le brief
+  RÉSULTAT (UN SEUL rendu par `SubagentHandback`, en dernière action, une fois toute commande terminée), pas un message à l'utilisateur. Et dès que le brief
   autorise à « lancer l'app et regarder le rendu », la clause : **n'utiliser qu'un
   serveur déjà en écoute qu'on n'a pas démarré ; ne jamais démarrer, redémarrer ni
   purger un service du dépôt** — sinon écrire « non vérifié au rendu ». Une
