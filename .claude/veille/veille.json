@@ -3,9 +3,9 @@
     "source": "hub de supervision VScode5, .claude/veille/veille.json",
     "projection": "entrees dont projets_concernes nomme VSCode1",
     "ne_pas_editer": "Fichier GENERE, en lecture seule : une correction faite ici sera ecrasee a la prochaine propagation. La veille s'ecrit AU HUB, ou elle est lue (section 3 du wiki) et arbitree. Une veille lancee depuis ce depot doit y etre remontee.",
-    "date": "2026-12-12"
+    "date": "2026-12-16"
   },
-  "derniere_veille": "2026-12-03T17:28:18+01:00",
+  "derniere_veille": "2026-12-16T14:45:41+01:00",
   "entrees": [
     {
       "titre": "microsoft/hve-core — skill PowerPoint python-pptx pilotée par YAML",
@@ -578,6 +578,25 @@
       "source_referentiel": "Anthropic - Claude Code CHANGELOG",
       "regle_proposee": "Skills du kit : verifier que toute commande shell inline est declarable et que /status ne liste aucun fichier agent/skill/hook casse ni matcher mort.",
       "action_corrective": "Au prochain cycle, relever /status par projet ; evaluer un hook PreSkillShellCommand sur les skills tierces BMAD (arbitrage utilisateur)."
+    },
+    {
+      "titre": "agentskills.io : optimiser les descriptions de skills par taux de declenchement (requetes should-trigger, repetees, seuil 0,5)",
+      "url": "https://agentskills.io/skill-creation/optimizing-descriptions",
+      "type": "pratique",
+      "projets_concernes": [
+        "VScode5",
+        "VSCode",
+        "VSCode1",
+        "VSCode2",
+        "VSCode3"
+      ],
+      "pertinence": "Le brief porte sur des skills qui dorment (bmad-agent-dev jamais utilise). Methode reproductible : jeu de requetes should/should-not trigger, chaque requete rejouee plusieurs fois, taux de declenchement, seuil 0,5. Source communautaire, non confrontee a nos mesures.",
+      "date": "2026-12-16",
+      "statut": "nouveau",
+      "source_referentiel": "agentskills.io - skill-creation / optimizing descriptions (doc communautaire, non provider)",
+      "regle_proposee": "Pour chaque skill dormante, mesurer un taux de declenchement sur un jeu fixe de requetes positives et negatives rejouees n fois, et le consigner (seuil 0,5 propose par la source).",
+      "action_corrective": "Sur les skills a 0 declenchement (dont bmad-agent-dev), constituer 5 requetes positives et 5 negatives, mesurer le taux, reecrire la description en conditions de declenchement si sous le seuil.",
+      "domaine": "agentic"
     }
   ]
 }
