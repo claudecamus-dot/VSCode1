@@ -4,7 +4,7 @@
 # | garder : la signaler au hub, qui corrige le canon et re-synchronise.
 # | (Depuis le hub : « py .claude/dispositif/sync_dispositif.py » — ce script
 # |  n'est pas déployé, il n'existe pas dans ce dépôt.)
-# | Provenance canon : 62d1e188 du 2026-12-12 — permet, au prochain sync, de dire si
+# | Provenance canon : 43f58537 du 2026-12-16 — permet, au prochain sync, de dire si
 # | une différence vient d'une édition locale ou d'une avance du canon (voir
 # | `determiner_cause` dans sync_dispositif.py au hub).
 # +---------------------------------------------------------------------------
@@ -1470,6 +1470,97 @@ def verifier_reprise(run: dict) -> str | None:
     return None
 
 
+# Meme liste que scan_transcripts._NOMS_TROU_GENERIQUES (test de synchro) : un nom generique
+# serait jete SANS signal par le scan ; on le refuse donc a l'ecriture.
+_NOMS_TROU_GENERIQUES = frozenset({
+    "table", "canon", "section", "dispositif", "script", "scripts", "agent", "agents",
+    "skill", "skills", "playbook", "playbooks", "test", "tests", "fichier", "hub", "kit",
+    "wiki", "journal", "doc", "docs", "code", "regle", "regles",
+    "state", "config", "settings", "hooks", "data", "index", "readme", "runs", "audits",
+    "veille", "supervision", "orchestration",
+})
+
+
+def verifier_trou_catalogue(run: dict) -> str | None:
+    """Champ OPTIONNEL `trou_catalogue: {resolution, nom, statut}` (2026-12-16) : seul un trou
+    DECLARE ainsi, statut `ouvert`, est compte par le scan (`catalogue_gaps`). Une resolution
+    deja faite se note en prose SANS le motif `resolution: <type> <nom>` (ou statut `resolu`).
+    Absent -> None ; present et mal forme -> REFUS (a tout resultat : un trou mal ecrit
+    serait lu comme du bruit)."""
+    if "trou_catalogue" not in run:
+        return None
+    tc = run["trou_catalogue"]
+    attendu = ("  Attendu : {\"resolution\": restauration|evolution|creation, \"nom\": <non vide>, "
+               "\"statut\": ouvert|resolu} - ou champ absent.")
+    if not isinstance(tc, dict):
+        return f"log_run REFUS : trou_catalogue doit etre un objet ({tc!r}).\n" + attendu
+    nom = tc.get("nom")
+    if tc.get("resolution") not in ("restauration", "evolution", "creation"):
+        return f"log_run REFUS : trou_catalogue.resolution hors vocabulaire : {tc.get('resolution')!r}.\n" + attendu
+    if not (isinstance(nom, str) and nom.strip()):
+        return f"log_run REFUS : trou_catalogue.nom vide ou non texte : {nom!r}.\n" + attendu
+    if "/" in nom or "\\" in nom:
+        return (f"log_run REFUS : trou_catalogue.nom doit etre un nom nu, pas un chemin : {nom!r} "
+                "(ex. `mon-agent`, pas `agents/mon-agent.md`).\n" + attendu)
+    if (nom.strip().lower() in _NOMS_TROU_GENERIQUES
+            or os.path.splitext(nom.strip().lower())[0] in _NOMS_TROU_GENERIQUES):
+        return (f"log_run REFUS : trou_catalogue.nom generique : {nom!r} (jamais compte par le scan, "
+                "donne un nom d'agent/skill/playbook precis).\n" + attendu)
+    if tc.get("statut") not in ("ouvert", "resolu"):
+        return f"log_run REFUS : trou_catalogue.statut hors vocabulaire : {tc.get('statut')!r}.\n" + attendu
+    return None
+
+
+CHAMP_REPRISES_NON_IMPUTABLES = "reprises_non_imputables_declarees"
+
+
+def _entier_positif(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _probleme_reprises(run: dict) -> str | None:
+    """Description du premier defaut des reprises du run, ou None (coherent)."""
+    if "reprises" not in run:
+        return None
+    rep = run["reprises"]
+    if not _entier_positif(rep):
+        return f"`reprises` doit etre un entier >= 0 ({rep!r})"
+    marqueur = run.get(CHAMP_REPRISES_NON_IMPUTABLES, 0)
+    if CHAMP_REPRISES_NON_IMPUTABLES in run and not _entier_positif(marqueur):
+        return f"`{CHAMP_REPRISES_NON_IMPUTABLES}` doit etre un entier >= 0 ({marqueur!r})"
+    portees = 0
+    for e in run.get("plan") or []:
+        if isinstance(e, dict) and "reprises" in e:
+            if not _entier_positif(e["reprises"]):
+                return f"`reprises` d'etape doit etre un entier >= 0 ({e['reprises']!r})"
+            if isinstance(e.get("agent"), str) and e["agent"].strip():
+                portees += e["reprises"]
+    if rep > 0 and portees + marqueur != rep:
+        return (f"reprises={rep} mais etapes portant un `agent` + `reprises` = {portees} et "
+                f"`{CHAMP_REPRISES_NON_IMPUTABLES}` = {marqueur} (somme attendue = {rep})")
+    return None
+
+
+def verifier_imputation_reprises(run: dict, strict: bool = False) -> str | None:
+    """Finding `reprises-par-agent-aveugles` (2026-12-16) : un run qui declare `reprises` > 0
+    doit les imputer a des etapes du plan, par l'entier `reprises` de l'etape (+ `agent`, le
+    champ que `scan_transcripts._imputer_reprises` lit pour charger l'agent) ; la SOMME des
+    etapes + `reprises_non_imputables_declarees` (marqueur explicite pour une reprise qui ne
+    revient a aucun agent : on n'invente pas un agent) doit egaler `reprises`. `reprises` (run
+    et etapes) doit etre un entier >= 0 ; absent ou 0 reste valide. `strict` (journal_strict) :
+    REFUS ; sinon AVERTISSEMENT stderr. Append seulement, non retroactif (R5)."""
+    probleme = _probleme_reprises(run)
+    if not probleme:
+        return None
+    msg = (probleme + ". Imputer : sur chaque etape reprise, `agent` + entier `reprises` ; "
+           f"reprise sans agent : `{CHAMP_REPRISES_NON_IMPUTABLES}: <n>` au niveau du run "
+           "(sinon la reprise ne pese sur aucun agent : reprises_non_imputables).")
+    if strict:
+        return "log_run REFUS : " + msg + " (journal_strict)"
+    print("log_run AVERTISSEMENT : " + msg, file=sys.stderr)
+    return None
+
+
 def extraire_cause_partiel(argv):
     """(argv sans le flag, valeur|None, present, erreur|None)."""
     reste, val, present, i = [], None, False, 0
@@ -2635,6 +2726,76 @@ def _raison_lot_ferme() -> str:
         return f"etat non verifiable ({type(exc).__name__})"
 
 
+# --- Story 19.58 : un candidat de lot porte son `modele` ---------------------------------
+# Le gain GMAH (14.8) se mesure en comparant des lots : `gravite.filtre_dur` exclut tout candidat
+# sans `modele` (`modele_absent`), et les 58 premieres lignes de lot n'en portaient aucun : 0
+# lot comparable sur 20 requis. `--lot` (mode GMAH VERIFIE actif, seul cas ou la ligne s'ecrit)
+# refuse donc un candidat dont le `modele` est absent, vide, ou hors du vocabulaire du moteur
+# (`filtre_dur` : `modele_invalide`, `modele_non_ascii`) ou dont le `perimetre` manque. Mode
+# eteint ou hors `--lot` : rien ne change. Le journal reste append-only : les lignes anciennes ne sont jamais reecrites.
+RAISON_MODELE_ABSENT = "modele_absent"
+# Meme regle que `scripts/cloture_lot.py` (CHAMPS_CANDIDAT_LOT) : le chemin direct `--lot` que
+# prescrit la SKILL exige aussi le `perimetre` (chaine non vide) ; `gravite.filtre_dur` exclut
+# sinon le candidat (`perimetre_absent`). Le type (chaine <= 200 car.) reste verifie en amont.
+RAISON_PERIMETRE_ABSENT = "perimetre_absent"
+
+
+def _filtre_dur_moteur():
+    """`filtre_dur` du moteur GMAH de ce depot, ou None (moteur sans cette fonction, illisible)."""
+    try:
+        mod = _charger_moteur_lot()
+        filtre = getattr(mod.rejouer.gravite(), "filtre_dur", None)
+    except Exception:  # noqa: BLE001 - l'absence se controle sans moteur ; le vocabulaire avertit
+        return None
+    return filtre if callable(filtre) else None
+
+
+def raison_modele_candidat(candidat, filtre=None):
+    """Raison de refus du `modele` d'UN candidat, ou None s'il est exploitable.
+    Absent, `null`, vide ou blanc : `modele_absent`, sans moteur. Sinon, si `filtre` (le
+    `filtre_dur` du moteur) est donne, sa raison `modele_*` : le vocabulaire est celui de
+    `gravite.py`, jamais recopie ici."""
+    modele = candidat.get("modele") if isinstance(candidat, dict) else None
+    if modele is None or (isinstance(modele, str) and not modele.strip()):
+        return RAISON_MODELE_ABSENT
+    if filtre is None:
+        return None
+    try:
+        raison = filtre({"modele": modele}, {})
+    except Exception:  # noqa: BLE001 - un moteur qui leve ne bloque pas le journal
+        return None
+    return raison if isinstance(raison, str) and raison.startswith("modele_") else None
+
+
+def raison_perimetre_candidat(candidat):
+    """`perimetre_absent` si le candidat n'a pas de `perimetre` (absent, `null`, vide ou blanc),
+    sinon None. Aucun moteur : le perimetre n'a pas de vocabulaire, seulement une presence."""
+    perimetre = candidat.get("perimetre") if isinstance(candidat, dict) else None
+    if isinstance(perimetre, str) and perimetre.strip():
+        return None
+    return RAISON_PERIMETRE_ABSENT
+
+
+def refus_modeles_lot(cands):
+    """Message de refus de `--lot` (mode verifie actif) si un candidat n'a pas de `modele`
+    exploitable ou pas de `perimetre`, sinon None. Nomme CHAQUE candidat fautif avec ses raisons."""
+    filtre = _filtre_dur_moteur()
+    if filtre is None:
+        print("log_run AVERTISSEMENT : le moteur GMAH n'expose pas filtre_dur ; vocabulaire du "
+              "modele non verifie (seule l'absence de modele est controlee).")
+    fautifs = []
+    for c in cands:
+        raisons = [r for r in (raison_modele_candidat(c, filtre), raison_perimetre_candidat(c)) if r]
+        if raisons:
+            fautifs.append(f"{c.get('nom')!r} ({', '.join(raisons)})")
+    if not fautifs:
+        return None
+    return (f"log_run REFUS : {FLAG_LOT} : candidat sans `modele` exploitable ou sans `perimetre` : "
+            f"{', '.join(fautifs)}. Chaque candidat d'un lot porte le `modele` reel (dans le "
+            "vocabulaire de gravite.py : ASCII a-z, 0-9, point, tiret, tiret bas) et le "
+            "`perimetre` du bras qu'il represente ; rien n'est ecrit (story 19.58).")
+
+
 def _lot_deja_journalise(run_id) -> bool:
     """True si une ligne de lot (`lot` vrai) porte deja ce run_id (cle d'idempotence)."""
     try:
@@ -2835,7 +2996,7 @@ def lignes_rattrapage(sortie_git: str, deja: set, traces: dict | None = None) ->
     n'est jamais completee apres coup : elle est sautee comme avant."""
     merges = []
     for brut in sortie_git.splitlines():
-        parts = brut.strip().split("\t", 2)
+        parts = brut.rstrip("\r\n").split("\t", 2)   # not strip(): an empty subject ends the line on its last tab
         if len(parts) == 3 and re.fullmatch(r"[0-9a-f]{40}", parts[0]):
             merges.append(parts)
     out = []
@@ -2911,7 +3072,7 @@ def _sans_fantomes(sortie_git: str, depot: str, ref: str):
     import subprocess
     merges = []
     for brut in sortie_git.splitlines():
-        parts = brut.strip().split("\t", 3)
+        parts = brut.rstrip("\r\n").split("\t", 3)   # not strip(): an empty subject ends the line on its last tab
         if len(parts) == 4 and re.fullmatch(r"[0-9a-f]{40}", parts[0]):
             merges.append(parts)
     tout = "".join(f"{h}\t{d}\t{s}\n" for h, d, _par, s in merges)
@@ -3234,6 +3395,11 @@ def main(argv) -> int:
         if _refus_cc:
             print(_refus_cc)
             return 1
+        if _lot:   # story 19.58 : mode verifie actif ici (le mode eteint est sorti plus haut)
+            _refus_modele = refus_modeles_lot(_cands)
+            if _refus_modele:
+                print(_refus_modele)
+                return 1
         run["candidats"], run["choix"] = _cands, _choix_brut
         if _flag_trace:
             if "trace_decision" in run:
@@ -3276,6 +3442,10 @@ def main(argv) -> int:
     if refus_reprise:
         print(refus_reprise)
         return 1
+    refus_trou = verifier_trou_catalogue(run)
+    if refus_trou:
+        print(refus_trou)
+        return 1
     refus_gt = verifier_gabarit_topologie(run)
     if refus_gt:
         print(refus_gt)
@@ -3287,6 +3457,10 @@ def main(argv) -> int:
     # stories 19.1/19.2 (lot s1912) : append, `--lot` compris (quasi tous les runs depuis le
     # 2026-10-30) ; jamais `--solde`. Opt-in hub (journal_strict).
     _strict = journal_strict()
+    refus_imputation = verifier_imputation_reprises(run, strict=_strict)
+    if refus_imputation:
+        print(refus_imputation)
+        return 1
     if _strict:
         refus_topo = verifier_topologie_obligatoire(run)
         if refus_topo:

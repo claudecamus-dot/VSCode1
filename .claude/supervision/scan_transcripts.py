@@ -4,7 +4,7 @@
 # | garder : la signaler au hub, qui corrige le canon et re-synchronise.
 # | (Depuis le hub : « py .claude/dispositif/sync_dispositif.py » — ce script
 # |  n'est pas déployé, il n'existe pas dans ce dépôt.)
-# | Provenance canon : 62d1e188 du 2026-12-12 — permet, au prochain sync, de dire si
+# | Provenance canon : 43f58537 du 2026-12-16 — permet, au prochain sync, de dire si
 # | une différence vient d'une édition locale ou d'une avance du canon (voir
 # | `determiner_cause` dans sync_dispositif.py au hub).
 # +---------------------------------------------------------------------------
@@ -59,6 +59,7 @@ import subprocess
 import sys
 import time
 import traceback
+import unicodedata
 
 SUP_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(SUP_DIR))
@@ -107,7 +108,7 @@ DORMANT_DAYS = 30
 # Au-delà de cet âge, l'instantané /skill-doctor ne contredit plus rien : le coût 7 j
 # qu'il rapporte glisse avec le temps (finding skill_doctor_snapshot:instantane-perime-17j,
 # arbitré le 2026-09-26 — un rapport de 17 jours faisait encore foi).
-SKILL_DOCTOR_MAX_JOURS = 7
+SKILL_DOCTOR_MAX_JOURS = 30  # cadence mensuelle (2026-12-16) : mesure facturee, sans cadence automatique
 # Version de la LOGIQUE DE DÉTECTION (préfiltre + parsing des invocations dans
 # scan()). À incrémenter à chaque fois qu'on apprend à reconnaître un mode
 # d'invocation de plus : le scan rejoue alors l'intégralité des transcripts au
@@ -130,6 +131,8 @@ ECHEC_PRUDENCE_MIN = 2  # échecs en orchestration à partir desquels un agent p
 # pour le jour où `echec` sera vraiment utilisé), s'y ajoute.
 REPRISE_PRUDENCE_SEUIL = 2  # reprises sur un même run à partir desquelles il compte comme "fort"
 REPRISES_PRUDENCE_MIN_RUNS = 5  # runs minimum pour qu'un agent soit mesurable (taux de fortes reprises)
+MESURE_REPRISES_FENETRE_RUNS = 100  # l'alerte juge les 100 derniers runs hors rattrapage, pas l'historique
+MESURE_REPRISES_RATIO_MIN = 0.5  # sous cette part imputable, la mesure par agent est aveugle
 REPRISES_PRUDENCE_MIN_AGENTS = 5  # agents mesurables minimum pour qu'une médiane flotte ait un sens
 
 
@@ -1158,7 +1161,17 @@ def ratio_qualification(runs: list) -> dict:
     une mesure qui n'a pas commencé serait lu comme un résultat.
     """
     lignes = [l for l in load_jsonl(PROMPTS_PATH) if isinstance(l, dict)]
-    vus = [l for l in lignes if not l.get("slash")]
+    # Lot s-grille (2026-12-13) : une notification en file (hand-back, tache de fond)
+    # declenche UserPromptSubmit comme une demande, le hook la marque `notif: true`. Ce
+    # n'est pas une demande a qualifier : sur la session 937e831d, 344 lignes pour 53
+    # demandes humaines. Seul le booleen JSON `true` exclut (un "true" ou un 1 ne masque
+    # pas une demande) ; un journal ecrit avant ce lot n'a pas la cle : rien ne change.
+    # Limite connue : un `<agent-message>` portant une vraie consigne n'est plus compte
+    # (ni ne recoit la grille). Ce ratio « workflow lance » mesure une PRESENCE (un run
+    # journalise face a une demande vue), pas un FONCTIONNEMENT (corollaire R6) ; ses
+    # dates « Depuis le » sont celles du premier prompt journalise, non d'une mise en prod.
+    vus = [l for l in lignes if not l.get("slash") and l.get("notif") is not True]
+    notifs = sum(1 for l in lignes if l.get("notif") is True)
     # Compte EXPLICITE, jamais une soustraction (revue 2026-09-02) : `len(lignes) -
     # len(vus)` publiait toute ligne mal formee comme « commande slash », un chiffre
     # invente sur une page d'arbitrage.
@@ -1176,7 +1189,7 @@ def ratio_qualification(runs: list) -> dict:
     # BORNE PAS le chiffre (un ecart est un signal, pas une erreur a masquer), on le
     # SIGNALE pour que l'affichage ne publie pas un pourcentage absurde sans avertir.
     part_fiable = part is None or part <= 1
-    return {"depuis": depuis, "prompts": len(vus), "slash": slash,
+    return {"depuis": depuis, "prompts": len(vus), "slash": slash, "notifs": notifs,
             "runs": len(orchestres), "part": part, "part_fiable": part_fiable}
 
 
@@ -1846,16 +1859,190 @@ def diagnostic_todos(diagnostic, arbitrages: list = None) -> list:
     return out
 
 
-def catalogue_gaps(runs: list) -> dict:
-    """Trous du catalogue (incrément C) : agrégat des `resolution: <type> <nom>` notés par
-    l'orchestrateur quand aucun agent ne couvrait la demande (restauration/évolution/création)."""
+_RE_TROU_HISTORIQUE = re.compile(
+    r"resolution:\s*(restauration|evolution|creation)\s+([\w./-]+)")
+_RESOLUTIONS_TROU = ("restauration", "evolution", "creation")
+# Mots de prose que l'ancien motif prenait pour un nom (relevé 2026-12-16 : table, canon,
+# section, dispositif...). Jamais un nom d'agent/skill/playbook : ignorés d'office.
+_NOMS_TROU_GENERIQUES = frozenset({
+    "table", "canon", "section", "dispositif", "script", "scripts", "agent", "agents",
+    "skill", "skills", "playbook", "playbooks", "test", "tests", "fichier", "hub", "kit",
+    "wiki", "journal", "doc", "docs", "code", "regle", "regles",
+    # Noms de dossiers/fichiers d'infrastructure : jamais un agent/skill a creer. log_run
+    # (`verifier_trou_catalogue`) les REFUSE a l'ecriture (meme liste, test de synchro).
+    "state", "config", "settings", "hooks", "data", "index", "readme", "runs", "audits",
+    "veille", "supervision", "orchestration",
+})
+_DOSSIERS_IGNORES = frozenset({"worktrees", "__pycache__", "node_modules", ".git"})
+
+
+def _noms_existants(racine: str) -> frozenset:
+    """Noms (fichier complet ET radical) de tout ce qui se trouve sous `scripts/` et
+    `.claude/` de `racine` (skills, agents, playbooks, scripts, donnees). Dossier absent : rien."""
+    noms = set()
+    for base in ("scripts", ".claude"):
+        for dossier, sous, fichiers in os.walk(os.path.join(racine, base)):
+            sous[:] = [d for d in sous if d not in _DOSSIERS_IGNORES]
+            for n in (*sous, *fichiers):
+                noms.add(n.lower())
+                noms.add(os.path.splitext(n)[0].lower())
+    return frozenset(noms)
+
+
+def _nom_de_trou_utilisable(nom: str, existants: frozenset, structure: bool = False) -> bool:
+    """True si `nom` peut designer un vrai trou : ni numerique, ni mot de prose, ni deja
+    present sur le disque. Historique (texte libre) : un chemin `a/b` est present si l'un de
+    ses composants l'est. `structure` (champ `trou_catalogue`) : seul le DERNIER composant
+    (basename, sans extension) est teste ; `agents/x.md` ne devient pas « existant » parce
+    que le dossier `agents` existe."""
+    nom = nom.strip().rstrip(".,;:)")
+    composants = [c for c in re.split(r"[\\/]", nom.lower()) if c]
+    if structure:
+        composants = composants[-1:]
+        nom = os.path.splitext(composants[0])[0] if composants else ""
+    if (len(nom) < 3 or nom.isdigit() or nom.lower() in _NOMS_TROU_GENERIQUES
+            or (structure and os.path.splitext(nom)[0].lower() in _NOMS_TROU_GENERIQUES)):
+        return False
+    return not any(c in existants or os.path.splitext(c)[0] in existants for c in composants)
+
+
+def catalogue_gaps(runs: list, racine: str = None) -> dict:
+    """Trous du catalogue (incrément C) : agrégat des demandes qu'aucun agent ne couvrait.
+
+    Un trou n'est compté que s'il est STRUCTURÉ : champ `trou_catalogue` du run
+    `{resolution, nom, statut}` avec `statut == "ouvert"` (écrit par log_run.py ; 2026-12-16 :
+    les 14 entrées lues dans le texte libre étaient toutes du bruit — prose, artefacts déjà
+    livrés, point final capturé ; « resolution: creation X » décrit une résolution FAITE).
+    L'ancien motif `resolution: <type> <nom>` des `notes` ne sert qu'à relire l'historique :
+    il ne produit un trou que si le run n'est pas `succes` ET que le nom n'existe nulle part
+    (skill, agent, playbook, script sous scripts/ ou .claude/) et n'est ni numérique ni générique."""
     gaps = {}
+    existants = None
     for r in runs:
-        for res, nom in re.findall(
-            r"resolution:\s*(restauration|evolution|creation)\s+([\w./-]+)", r.get("notes") or ""
-        ):
-            gaps[(res, nom)] = gaps.get((res, nom), 0) + 1
+        tc = r.get("trou_catalogue")
+        if isinstance(tc, dict):
+            nom = tc.get("nom")
+            if tc.get("resolution") in _RESOLUTIONS_TROU and isinstance(nom, str) and nom.strip():
+                cle = (tc["resolution"], nom.strip().lower())
+                if tc.get("statut") == "resolu":
+                    gaps.pop(cle, None)   # l'etat du DERNIER run portant la cle fait foi
+                elif tc.get("statut") == "ouvert":
+                    if tc["resolution"] == "creation":
+                        # Creer ce qui existe deja n'est pas un trou ; evolution/restauration
+                        # portent par nature sur un nom existant : pas de controle.
+                        if existants is None:
+                            existants = _noms_existants(racine or REPO)
+                        if not _nom_de_trou_utilisable(nom, existants, structure=True):
+                            continue
+                    gaps[cle] = gaps.get(cle, 0) + 1
+            continue
+        if r.get("resultat") == "succes":
+            continue
+        for res, nom in _RE_TROU_HISTORIQUE.findall(r.get("notes") or ""):
+            if existants is None:
+                existants = _noms_existants(racine or REPO)
+            nom = nom.rstrip(".,;:)")
+            if _nom_de_trou_utilisable(nom, existants):
+                gaps[(res, nom.lower())] = gaps.get((res, nom.lower()), 0) + 1
     return gaps
+
+
+def mesure_reprises(runs: list) -> dict:
+    """Alerte de MESURE (finding reprises-par-agent-aveugles, 2026-12-16) : part des reprises
+    journalisées qu'une étape du plan porte (`reprises` entier sur l'étape, voir
+    `_imputer_reprises`). Sous le seuil, `prudence_reprises` juge sur un échantillon
+    aveugle : « rien signalé » ne veut alors pas dire « rien à signaler »."""
+    tous = list(_runs_hors_rattrapage(runs or []))
+
+    def _compter(sous_ensemble):
+        total = non_imp = runs_avec = runs_non_imp = 0
+        for r in sous_ensemble:
+            rep = _reprises_d_etape(r.get("reprises")) or 0
+            if rep <= 0:
+                continue
+            _, reste = _imputer_reprises(r, rep)
+            total += rep
+            non_imp += reste
+            runs_avec += 1
+            runs_non_imp += int(reste > 0)
+        return total, non_imp, runs_avec, runs_non_imp
+
+    total, non_imp, runs_avec, runs_non_imp = _compter(tous[-MESURE_REPRISES_FENETRE_RUNS:])
+    h_total, h_non_imp, _, _ = _compter(tous)
+    ratio = round((total - non_imp) / total, 3) if total else None
+    return {
+        "reprises_total": total, "imputables": total - non_imp, "non_imputables": non_imp,
+        "runs_avec_reprises": runs_avec, "runs_non_imputables": runs_non_imp,
+        "ratio_imputable": ratio, "seuil_alerte": MESURE_REPRISES_RATIO_MIN,
+        "alerte": ratio is not None and ratio < MESURE_REPRISES_RATIO_MIN,
+        "fenetre_runs": MESURE_REPRISES_FENETRE_RUNS,
+        # Information seule (historique immuable, jamais une alerte) : le ratio d'alerte ne
+        # porte que sur la fenetre, sinon il ne pourrait plus jamais se corriger.
+        "historique": {"reprises_total": h_total, "non_imputables": h_non_imp,
+                       "ratio_imputable": round((h_total - h_non_imp) / h_total, 3) if h_total else None},
+    }
+
+
+# Story 30.1, item 5 (read side): the canonical key of a plan-step agent. The write side
+# (`log_run.py`, strict mode) admits several spellings of one agent; the reader used to index
+# the raw text, so one agent was split over several keys. Only the equivalences the write side
+# and `tableau_amelioration._cle_agent` already declare are merged; the rest stays as written.
+AGENTS_CONNUS_DEFAUT = ("session-principale", "general-purpose", "Explore", "Plan",
+                        "claude-code-guide", "statusline-setup", "utilisateur-produit",
+                        "pptx-verify")
+_SESSION_FORMES = ("session principale", "session-principale", "session_principale")
+_RE_AGENT_MULTIPLICATEUR = re.compile(r"(?P<base>.+?) x(?:[2-9]|[1-9][0-9]{1,2})")  # 2..999 copies
+
+
+def _norme_agent(libelle: str) -> str:
+    """casefold, accents removed (NFKD), spaces folded: the comparison, never the written key
+    (same rule as `log_run._normaliser_agent`)."""
+    sans_accents = "".join(c for c in unicodedata.normalize("NFKD", libelle)
+                           if not unicodedata.combining(c))
+    return " ".join(sans_accents.casefold().split())
+
+
+def cle_agent_canonique(libelle, connus=()) -> str:
+    """Canonical key of the agent of a plan step (story 30.1, item 5).
+
+    Compared after `_norme_agent`; a trailing non-empty `(qualifier)` closing the label, then a
+    trailing ` x<N>` (2 to 999), then a `sous-agent ` prefix are dropped; the three spellings of
+    the session give `session-principale`; a name equal to a KNOWN agent (`AGENTS_CONNUS_DEFAUT`
+    and `connus`) takes that agent's exact spelling (the SubagentStart hook compares keys to
+    `agent_type` case-sensitively); `skill <nom>` and `salle <nom>` keep their prefix in normalized
+    form. Anything else is returned AS WRITTEN: no merge that nothing declares."""
+    if not isinstance(libelle, str):
+        return libelle
+    norme = _norme_agent(libelle)
+    base, ouvrante, qualificatif = norme.partition("(")
+    if ouvrante and norme.endswith(")") and qualificatif[:-1].strip():
+        norme = base.strip()
+    multiple = _RE_AGENT_MULTIPLICATEUR.fullmatch(norme)
+    if multiple:
+        norme = multiple.group("base").strip()
+    if norme.startswith("sous-agent "):   # `_norme_agent` trims: the name after it is never empty
+        norme = norme[len("sous-agent "):]
+    if norme in _SESSION_FORMES:
+        return "session-principale"
+    for nom in (*AGENTS_CONNUS_DEFAUT, *connus):
+        if isinstance(nom, str) and _norme_agent(nom) == norme:
+            return nom
+    for prefixe in ("skill ", "salle "):
+        if norme.startswith(prefixe):   # never an empty name: `_norme_agent` trims the label
+            return norme
+    return libelle
+
+
+def noms_agents_depot(racine=None) -> tuple:
+    """Stems of the regular `*.md` files of `<racine>/.claude/agents` (REPO by default): the
+    agent names the write side admits. Folder absent or unreadable: ()."""
+    dossier = os.path.join(racine or REPO, ".claude", "agents")
+    try:
+        return tuple(sorted(nom[:-3] for nom in os.listdir(dossier)
+                            if nom.lower().endswith(".md") and len(nom) > 3
+                            and os.path.isfile(os.path.join(dossier, nom))))
+    except OSError:
+        return ()
 
 
 def _reprises_d_etape(valeur):
@@ -1887,7 +2074,21 @@ def _cumuler_non_imputable(compteur: dict, reste: int) -> None:
         compteur["runs_fortes_reprises"] += int(reste >= REPRISE_PRUDENCE_SEUIL)
 
 
-def build_runs_stats(runs: list, avec_non_imputable: bool = False):
+def _runs_hors_rattrapage(runs):
+    """The runs of a journal, without its catch-up lines. Story 19.57 (voice 3, P2-B): a catch-up
+    line (`rattrapage: true`, `log_run --rattrapage`) now carries the `reprises` fixed at the
+    closing of its lot and has no plan: read as a run, all of them would land in `non_imputable`.
+    A catch-up line is never a run of a reprise statistic (arbitrage story:19.2, 2026-12-09), as
+    in every other reader; only the boolean `true` is one, and only while it carries no verdict
+    (absent or `en-attente-validation`): a catch-up line settled by a human (`echec`, `partiel`,
+    `succes`) is a result and stays read (voices T2 2 and 3). A function of its own: the test
+    stays out of `build_runs_stats`, which sits at the C901 threshold."""
+    for r in runs:
+        if r.get("rattrapage") is not True or r.get("resultat") not in (None, "en-attente-validation"):
+            yield r
+
+
+def build_runs_stats(runs: list, avec_non_imputable: bool = False, connus=()):
     """Plan vs réel (O-C) : taux de réussite par playbook et par agent, à partir de runs.jsonl.
 
     Approximation assumée : un run n'enregistre qu'un résultat global (log_run.py, format
@@ -1900,6 +2101,11 @@ def build_runs_stats(runs: list, avec_non_imputable: bool = False):
     `runs_fortes_reprises` suit la même règle. Le playbook garde les reprises du run.
     `avec_non_imputable=True` rend ce compteur en troisième valeur ; par défaut, la forme
     de retour (par_playbook, par_agent) est inchangée pour les appelants existants.
+
+    Story 30.1, item 5 (lecture) : `par_agent` est indexé par la clé CANONIQUE de l'agent
+    (`cle_agent_canonique`, `connus` = noms d'agents du dépôt en plus des intégrés), jamais
+    par le texte brut : `session principale`, `Session_Principale` et `session principale x2`
+    sont UN agent ; un libellé que rien ne déclare équivalent reste tel qu'écrit.
 
     `en-cours` (run journalisé dès la composition du plan, avant l'exécution) est compté
     à part : il ne dit encore ni réussite ni échec, donc l'inclure dans `n` fausserait les
@@ -1947,7 +2153,7 @@ def build_runs_stats(runs: list, avec_non_imputable: bool = False):
             e["echecs"] += 1
 
     non_imputable = {"runs": 0, "reprises": 0, "runs_fortes_reprises": 0}
-    for r in runs:
+    for r in _runs_hors_rattrapage(runs):
         resultat = r.get("resultat")
         reprises = _reprises_d_etape(r.get("reprises")) or 0
         playbook = r.get("playbook")
@@ -1955,11 +2161,17 @@ def build_runs_stats(runs: list, avec_non_imputable: bool = False):
             cumuler(par_playbook, playbook, resultat, reprises)
         imputees, reste = _imputer_reprises(r, reprises)
         for agent, portee in imputees:
-            cumuler(par_agent, agent, resultat, portee)
+            cumuler(par_agent, cle_agent_canonique(agent, connus), resultat, portee)
         _cumuler_non_imputable(non_imputable, reste)
     if avec_non_imputable:
         return par_playbook, par_agent, non_imputable
     return par_playbook, par_agent
+
+
+def stats_des_runs_du_depot(runs: list) -> tuple:
+    """`build_runs_stats` with the agent names of THIS repository (`.claude/agents/*.md`) as the
+    known spellings: the one call the scan makes (story 30.1, item 5)."""
+    return build_runs_stats(runs, avec_non_imputable=True, connus=noms_agents_depot())
 
 
 # Skills dont la portee est le HUB de supervision, jamais le depot ou elles sont
@@ -2430,6 +2642,7 @@ def build_routing_hints(state: dict, fam: dict, par_playbook: dict, par_agent: d
         "reprises_non_imputables": int((non_imputable or {}).get("reprises", 0) or 0),
         "prudence": prudence,
         "prudence_reprises": prudence_reprises_statut,
+        "mesure_reprises": mesure_reprises(runs or []),
         "trous_catalogue": [
             {"resolution": res, "nom": nom, "n": n}
             for (res, nom), n in sorted(gaps.items(), key=lambda kv: -kv[1])
@@ -2769,7 +2982,8 @@ def build_page(state: dict, fam: dict, todos: list, diag_todos: list = None, dia
         part = "?" if ratio["part"] is None else f"{ratio['part'] * 100:.0f} %"
         L.append(
             f"Depuis le {_fmt_date(ratio['depuis'])} : **{ratio['prompts']}** demande(s) "
-            f"vue(s) hors commande slash (+ {ratio['slash']} slash), **{ratio['runs']}** "
+            f"vue(s) hors commande slash (+ {ratio['slash']} slash, hors "
+            f"{ratio.get('notifs', 0)} notification(s) en file), **{ratio['runs']}** "
             f"run(s) orchestré(s) journalisé(s) sur la même fenêtre — soit **{part}** "
             "des demandes orchestrées."
         )
@@ -3644,7 +3858,7 @@ def main(argv) -> int:
     todos = build_todos(state.get("skills", {}), fam, catalogue_gaps(runs),
                         arbitrages, state=state)
 
-    par_playbook, par_agent, non_imputable = build_runs_stats(runs, avec_non_imputable=True)
+    par_playbook, par_agent, non_imputable = stats_des_runs_du_depot(runs)
     diagnostic = load_diagnostic()
     diag_todos = diagnostic_todos(diagnostic, arbitrages)
     masques = diagnostic_masques(diagnostic, arbitrages)
