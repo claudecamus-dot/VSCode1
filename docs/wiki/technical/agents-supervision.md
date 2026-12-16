@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-06
+updated: 2026-12-15
 generated-by: .claude/supervision/scan_transcripts.py (superviseur d'agents, étage 1)
 ---
 
@@ -8,7 +8,7 @@ generated-by: .claude/supervision/scan_transcripts.py (superviseur d'agents, ét
 > ⚠️ **Page générée automatiquement** (hook SessionStart → `.claude/supervision/scan_transcripts.py`).
 > **Ne pas éditer à la main** — toute modification serait écrasée au prochain scan.
 
-Dernier scan : 2026-12-06T17:59:02+01:00 · **83 sessions** (transcripts) · **61** invocations de skills · **109** lancements de sous-agents.
+Dernier scan : 2026-12-12T21:51:49+01:00 · **83 sessions** (transcripts) · **61** invocations de skills · **109** lancements de sous-agents.
 
 ## Skills — usage réel
 
@@ -51,9 +51,9 @@ Dernier scan : 2026-12-06T17:59:02+01:00 · **83 sessions** (transcripts) · **6
 
 ## Jamais utilisés
 
-**projet** — 1/16 jamais invoqués :
+**projet** — 2/17 jamais invoqués :
 
-`agent-securite`
+`agent-securite`, `evaluation-sans-script`
 
 **BMAD** — 40/46 jamais invoqués :
 
@@ -84,7 +84,7 @@ _Consommés en lisant/exécutant leurs `scripts/`, ou via un sous-agent qui les 
 ⚠️ **Mesure incomplète** — 83 transcript(s) sur 83 absent(s) du disque. Un `n=0` ne veut plus dire « jamais invoquée » mais « on ne le voit plus » : les listes ci-dessous sous-estiment l'usage réel. Ne rien désinstaller sur cette base.
 
 1. **Désinstaller les shims BMAD dépréciés** (4) : `bmad-create-architecture` → `bmad-architecture`, `bmad-create-prd` → `bmad-prd`, `bmad-edit-prd` → `bmad-prd`, `bmad-validate-prd` → `bmad-prd` — dépréciés par BMAD dans leur propre `description`, chacun avec son remplaçant ; le seul élagage qui ne repose pas sur notre mesure d'usage.
-2. **Skills projet sans usage** : `agent-securite` — vérifier pertinence et déclencheurs.
+2. **Skills projet sans usage** : `agent-securite`, `evaluation-sans-script` — vérifier pertinence et déclencheurs.
 3. **Skills en sommeil (>30 j sans usage)** : `agent-orchestrator`, `auditor`, `auditor-subagent`, `bmad-code-review`, `bmad-prd`, `bmad-product-brief`, `bmad-recherche`, `bmad-review-adversarial-general`, `bmad-review-edge-case-hunter`, `bmad-revue`, `bmad-technical-research`, `developer`, `ppt-designer`, `pptx-verify`, `qa-engineer`, `reviewer`, `security-auditor`, `ux-designer`.
 
 ## Arbitrages enregistrés
@@ -159,7 +159,7 @@ _14 constat(s) de ce diagnostic écarté(s) par un arbitrage — pour en rouvrir
 
 ## Seuil de qualification — la mesure
 
-Depuis le 2026-09-04 : **155** demande(s) vue(s) hors commande slash (+ 25 slash), **6** run(s) orchestré(s) journalisé(s) sur la même fenêtre — soit **4 %** des demandes orchestrées.
+Depuis le 2026-09-04 : **158** demande(s) vue(s) hors commande slash (+ 25 slash), **6** run(s) orchestré(s) journalisé(s) sur la même fenêtre — soit **4 %** des demandes orchestrées.
 _Ce chiffre ne dit pas ce qui AURAIT dû être orchestré : le hook compte, il ne juge pas. Il donne le dénominateur qui manquait pour arbitrer le seuil sur données plutôt que sur habitude._
 
 ---
