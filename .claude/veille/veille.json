@@ -3,9 +3,9 @@
     "source": "hub de supervision VScode5, .claude/veille/veille.json",
     "projection": "entrees dont projets_concernes nomme VSCode1",
     "ne_pas_editer": "Fichier GENERE, en lecture seule : une correction faite ici sera ecrasee a la prochaine propagation. La veille s'ecrit AU HUB, ou elle est lue (section 3 du wiki) et arbitree. Une veille lancee depuis ce depot doit y etre remontee.",
-    "date": "2026-12-16"
+    "date": "2026-12-17"
   },
-  "derniere_veille": "2026-12-16T14:45:41+01:00",
+  "derniere_veille": "2026-12-16T18:20:25+01:00",
   "entrees": [
     {
       "titre": "microsoft/hve-core — skill PowerPoint python-pptx pilotée par YAML",
@@ -596,6 +596,147 @@
       "source_referentiel": "agentskills.io - skill-creation / optimizing descriptions (doc communautaire, non provider)",
       "regle_proposee": "Pour chaque skill dormante, mesurer un taux de declenchement sur un jeu fixe de requetes positives et negatives rejouees n fois, et le consigner (seuil 0,5 propose par la source).",
       "action_corrective": "Sur les skills a 0 declenchement (dont bmad-agent-dev), constituer 5 requetes positives et 5 negatives, mesurer le taux, reecrire la description en conditions de declenchement si sous le seuil.",
+      "domaine": "agentic"
+    },
+    {
+      "titre": "Claude Code 2.1.345-2.1.348 : xargs hors des allow Bash, hooks avec model/context_window, approbations de hooks de skills ignorees en auto mode",
+      "url": "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md#2.1.348",
+      "type": "pratique",
+      "projets_concernes": [
+        "VScode5",
+        "VSCode",
+        "VSCode1",
+        "VSCode2",
+        "VSCode3",
+        "VSCode4"
+      ],
+      "pertinence": "Trois changements touchent le dispositif de la flotte : une regle Bash(rm *) ne couvre plus rm lance via xargs (elle demande), l auto mode ignore les approbations venant de hooks de skills/agents, et les hooks Stop/Tool recoivent model et context_window_size. Constat de lecture du changelog, non rejoue sur la flotte.",
+      "date": "2026-12-16",
+      "statut": "nouveau",
+      "source_referentiel": "Anthropic - Claude Code CHANGELOG 2.1.345 a 2.1.348",
+      "regle_proposee": "Auditer les allow Bash de settings.json qui supposent un xargs couvert, et verifier qu aucun hook de skill ou d agent ne sert de seule approbation en auto mode.",
+      "action_corrective": "Par projet : relire les allow Bash, deplacer toute approbation portee par un hook de skill vers settings.json, tester le comportement en auto mode.",
+      "domaine": "agentic"
+    },
+    {
+      "titre": "skill-validator : linter de conformite au standard agentskills",
+      "url": "https://github.com/agent-ecosystem/skill-validator",
+      "type": "outil",
+      "projets_concernes": [
+        "VScode5",
+        "VSCode",
+        "VSCode1",
+        "VSCode2",
+        "VSCode3",
+        "VSCode4"
+      ],
+      "pertinence": "Linter de structure, frontmatter, limites de tokens, liens internes et blocs de code, livre en hook pre-commit ; applicable a nos skills et a leur propagation par le kit. Maturite non verifie a la source (snippet de recherche).",
+      "date": "2026-12-16",
+      "statut": "nouveau",
+      "regle_proposee": "Une skill propagee doit passer un controle de forme avant export (frontmatter, liens internes, taille).",
+      "action_corrective": "Comparer a ce que verifient deja export_agentic --check et test_frontmatter ; ne rien installer avant arbitrage.",
+      "source_referentiel": "GitHub - veille 2026-12-16 (agent veille-agentic, partiel)",
+      "domaine": "agentic"
+    },
+    {
+      "titre": "destructive_command_guard (dcg) : garde-fou de commandes destructives",
+      "url": "https://github.com/Dicklesworthstone/destructive_command_guard",
+      "type": "outil",
+      "projets_concernes": [
+        "VScode5",
+        "VSCode",
+        "VSCode1",
+        "VSCode2",
+        "VSCode3",
+        "VSCode4"
+      ],
+      "pertinence": "Garde-fou de commandes destructives avec mode scan pre-commit/CI, comparable a nos hooks guard_destructive_git et guard_*. Maturite non verifie a la source (snippet de recherche).",
+      "date": "2026-12-16",
+      "statut": "nouveau",
+      "regle_proposee": "Confronter nos guard_* a un garde-fou tiers sur des cas adverses (chainage, pipe, variable en position de commande).",
+      "action_corrective": "Lire le depot, extraire sa liste de motifs, la rejouer contre nos guards en test ; ne pas remplacer un guard maison.",
+      "source_referentiel": "GitHub - veille 2026-12-16 (agent veille-agentic, partiel)",
+      "domaine": "agentic"
+    },
+    {
+      "titre": "cc-safety-net : garde-fou de commandes pour plusieurs CLIs d'agents",
+      "url": "https://github.com/kenryu42/cc-safety-net",
+      "type": "outil",
+      "projets_concernes": [
+        "VScode5",
+        "VSCode",
+        "VSCode1",
+        "VSCode2",
+        "VSCode3",
+        "VSCode4"
+      ],
+      "pertinence": "Garde-fou de commandes pour plusieurs CLIs d'agents, mis a jour le 2026-11-23 d'apres un snippet. Maturite non verifie a la source (snippet de recherche).",
+      "date": "2026-12-16",
+      "statut": "nouveau",
+      "regle_proposee": "Meme comparaison que dcg : motifs couverts par un tiers et absents de nos guard_*.",
+      "action_corrective": "Traiter avec dcg et cc-safe-setup comme un seul arbitrage ; aucune installation sans accord.",
+      "source_referentiel": "GitHub - veille 2026-12-16 (agent veille-agentic, partiel)",
+      "domaine": "agentic"
+    },
+    {
+      "titre": "cc-safe-setup (yurukusa) : 16 hooks de production et 5 gabarits",
+      "url": "https://github.com/yurukusa/cc-safe-setup",
+      "type": "outil",
+      "projets_concernes": [
+        "VScode5",
+        "VSCode",
+        "VSCode1",
+        "VSCode2",
+        "VSCode3",
+        "VSCode4"
+      ],
+      "pertinence": "Seize hooks et cinq gabarits ; signale que les guards a motifs se contournent par chainage ou pipe. Le contournement par pipe vient d'un article tiers (dev.to), pas du depot. Maturite non verifie a la source (snippet de recherche).",
+      "date": "2026-12-16",
+      "statut": "nouveau",
+      "regle_proposee": "Ecrire des cas adverses (commande chainee, pipe, sous-shell) dans les tests de nos guards, a partir de cette liste.",
+      "action_corrective": "Extraire les cas de contournement cites, les rejouer sur guard_destructive_git et le garde des registres, corriger ce qui passe.",
+      "source_referentiel": "GitHub + article tiers - veille 2026-12-16 (agent veille-agentic, partiel)",
+      "domaine": "agentic"
+    },
+    {
+      "titre": "skills.sh (registre Vercel) : risque de chaine d'approvisionnement des skills",
+      "url": "https://rywalker.com/research/skills-sh",
+      "type": "pratique",
+      "projets_concernes": [
+        "VScode5",
+        "VSCode",
+        "VSCode1",
+        "VSCode2",
+        "VSCode3",
+        "VSCode4"
+      ],
+      "pertinence": "Selon un blog tiers non relu, aucune curation ni verification d'editeur : tout depot avec un SKILL.md est liste, classement par telemetrie d'installs (juge manipulable) ; Trail of Bits aurait contourne le detecteur de skills malveillantes. Doc officielle : audits de securite routiniers, Vercel ne garantit ni qualite ni securite, partenaire de scan Snyk. Les chiffres du blog ne sont pas recoupes.",
+      "date": "2026-12-16",
+      "statut": "nouveau",
+      "regle_proposee": "Aucune skill issue d'un registre public n'est installee sans lecture de son contenu et de ses scripts.",
+      "action_corrective": "Verifier que install_agentic et le kit n'ont aucune voie vers skills.sh ; rien a changer si c'est le cas.",
+      "source_referentiel": "rywalker.com + skills.sh/docs - veille 2026-12-16 (partiel : pages de recherche vides, accueil en echec reseau)",
+      "revue_par_pairs": "non",
+      "domaine": "agentic"
+    },
+    {
+      "titre": "find-skills (vercel-labs) : meta-skill de decouverte, vecteur de chaine d'approvisionnement",
+      "url": "https://dev.to/skillselion/the-entire-claude-code-skills-top-10-belongs-to-three-authors-anthropic-holds-one-slot-27jc",
+      "type": "skill",
+      "projets_concernes": [
+        "VScode5",
+        "VSCode",
+        "VSCode1",
+        "VSCode2",
+        "VSCode3",
+        "VSCode4"
+      ],
+      "pertinence": "Installe d'autres skills depuis le registre, donc a auditer avant tout usage ; 2,7 M d'installs fin juillet contre 2,0 M en juin (agregateurs, non verifie). Meme page : agent-browser (591 K, sans equivalent flotte hors pdf/pptx). Editeur de premiere partie, registre non audite.",
+      "date": "2026-12-16",
+      "statut": "nouveau",
+      "regle_proposee": "Une skill qui en installe d'autres est interdite dans la flotte sans arbitrage explicite.",
+      "action_corrective": "Ne rien installer ; verifier par grep qu'aucune skill de la flotte n'appelle un installateur de skills.",
+      "source_referentiel": "dev.to (snapshot du 29 juillet, agregateur) - veille 2026-12-16",
       "domaine": "agentic"
     }
   ]
