@@ -598,9 +598,9 @@ tant que l'essai qui la tranche n'est pas arbitré. Le modèle d'un agent éping
 | Lecture, recherche, plan simple | Sonnet low | documenté + mesuré | F § 3 (low « such as subagents ») ; F § 4 : plan Sonnet low 0,16 $, 12,4 min (n = 11) |
 | Opérations mécaniques (fusion, porte, archive) | Sonnet low, ou un script à 0 jeton | documenté | F § 3 et § 5 (Sonnet n = 1 : coût non mesuré) |
 | Analyse, diagnostic | Sonnet medium, brief amélioré | mesuré | F § 4 : 20 diagnostics sur 27 sur Opus ; règle du hub du 2026-10-04 (pas d'Opus en diagnostic) |
-| Revue T1 (1 voix) | `bmad-revue` (pin Sonnet medium), JAMAIS `general-purpose` | mesuré + hypothèse | F § 4 (coût, 2,27 → 0,91 $) ; qualité : essai A, story 28.46 ; routage : `py scripts/mesure_voix_revue.py` (2026-12-16) |
+| Revue T1 (1 voix) | `bmad-revue` (pin Opus medium), JAMAIS `general-purpose` | mesuré | F § 4 (coût, 2,27 → 0,91 $) ; qualité : essai A, story 28.46 (décision utilisateur 2026-12-17 : opus-medium 7/10 contre 4/10 pour sonnet-low, opus-xhigh 9/10, écart sous la limite de détection) ; routage : `py scripts/mesure_voix_revue.py` (2026-12-16) |
 | Exécution, implémentation standard | Sonnet low | documenté | décision utilisateur 2026-12-09 ; F § 3 (low « such as subagents ») |
-| Revue T2 (3 voix) | `bmad-revue` + `model: opus` passé à l'appel (surcharge le pin sonnet) : deux voix Opus medium, une voix adverse Opus high | documenté + hypothèse | F § 3 (high quand « verification matters ») ; qualité : essai A, story 28.46 ; `modele_resolu` claude-opus-5-5 vérifié sur 7 lancements T2 |
+| Revue T2 (3 voix) | `bmad-revue` (pin Opus), `effort: medium` passé à l'appel pour les trois voix, adverse comprise (décision utilisateur 2026-12-17, adverse en medium : non mesurée par l'essai A) | documenté + hypothèse | F § 3 (high quand « verification matters », écartée par la décision) ; qualité : essai A, story 28.46 ; `modele_resolu` claude-opus-5-5 vérifié sur 7 lancements T2 |
 | Conducteur de story | Sonnet xhigh, `effort: xhigh` dans `conducteur-story.md` (`model: sonnet`) | documenté + mesuré | F § 3 (xhigh « over 30 minutes ») ; F § 4 : médiane 45 min, n = 12, mesuré sur Opus, non causal ; xhigh sur Sonnet : non vérifié |
 
 **Effort épinglé.** Frontmatter `effort:` : `conducteur-story` xhigh, `bmad-revue` medium,
