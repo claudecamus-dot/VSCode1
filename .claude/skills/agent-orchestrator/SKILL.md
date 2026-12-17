@@ -20,8 +20,8 @@ Détail de chaque section, à lire quand elle s'applique :
 [salles](references/salles.md) · [journal](references/journal.md) ·
 [rag précédent](references/commandes-et-routage.md).
 
-<!-- SOCLE-PROVENANCE: socle : dccb6842 du 2026-12-16 -->
-> **Socle généré** — tout ce qui suit `## Méthode` vient du hub de supervision (`dccb6842`, 2026-12-16) et sera **réécrit** à la prochaine propagation.
+<!-- SOCLE-PROVENANCE: socle : f4dbabdd du 2026-12-17 -->
+> **Socle généré** — tout ce qui suit `## Méthode` vient du hub de supervision (`f4dbabdd`, 2026-12-17) et sera **réécrit** à la prochaine propagation.
 > Le chapitre « Portée sur ce projet » ci-dessous, lui, n'est jamais réécrit : c'est le travail local.
 
 ## Portée sur ce projet (import du 2026-07-21 ; flotte arbitrée le 2026-07-21)
@@ -79,14 +79,14 @@ le hub.
 - **Orchestrer** : ≥ 2 étapes dépendantes, ≥ 2 agents/skills, vérifications obligatoires
   en jeu (voir table), ou action difficilement réversible au milieu d'un enchaînement.
   Orchestrer décide de la MÉTHODE (plan, modes, sous-agents) — pas du journal.
-- **Journaliser (`log_run.py`) — une correction ou un bug traité** avec sa preuve ; **plus chaque lot orchestré clos en mode GMAH vérifié actif** (`--lot`, § 5 ; mode éteint ou non vérifiable : rien) ; tout le reste (exécution directe, question, état des lieux, aller-retour) ne s'inscrit PAS dans `runs.jsonl` ([regles-detaillees](references/regles-detaillees.md) § « Qualifier » ; [journal](references/journal.md)).
-- **Parallèle par défaut** : sujets indépendants EN PARALLÈLE en arrière-plan, annoncé en une ligne ; garde-fous § 2 ter ; dépendance de données, même fichier ou code couplé : cascade ; agents par classe : [regles-detaillees](references/regles-detaillees.md) § « Effort proportionnel » (et § « Qualifier : parallèle par défaut »).
+- **Journaliser (`log_run.py`) — une correction ou un bug traité** avec sa preuve ; **plus chaque lot orchestré clos en mode GMAH vérifié actif** (`--lot`, § 5 ; mode éteint ou non vérifiable : rien) ; tout le reste (exécution directe, question, état des lieux, aller-retour) ne s'inscrit PAS dans `runs.jsonl` ([règles](references/regles-detaillees.md) § « Qualifier » ; [journal](references/journal.md)).
+- **Parallèle par défaut** : sujets indépendants EN PARALLÈLE en arrière-plan, annoncé en une ligne ; garde-fous § 2 ter ; dépendance de données, même fichier ou code couplé : cascade ; agents par classe : [règles](references/regles-detaillees.md) § « Effort proportionnel » (et § « Qualifier : parallèle par défaut »).
 
-**Un aller-retour sur un livrable pas encore validé n'est jamais une nouvelle orchestration** : exécution directe, jamais rejournalisé ; le run reste `en-attente-validation` jusqu'à `--solde` ([regles-detaillees](references/regles-detaillees.md) § « Qualifier : aller-retour »).
+**Un aller-retour sur un livrable pas encore validé n'est jamais une nouvelle orchestration** : exécution directe, jamais rejournalisé ; le run reste `en-attente-validation` jusqu'à `--solde` ([règles](references/regles-detaillees.md) § « Qualifier : aller-retour »).
 
 ### 1 bis. Les signaux de SessionStart se traitent au premier message, pas sur demande
 
-**Règle** : quand le hook SessionStart signale un reliquat non commité ou des findings/trouvailles sans arbitrage que le premier message ne mentionne pas, les traiter (ou les proposer) AU PREMIER TOUR ; le signal du hook EST la demande, aucune étape suivante n'est dispensée (texte intégral : [regles-detaillees](references/regles-detaillees.md) § « 1 bis : règle »).
+**Règle** : quand le hook SessionStart signale un reliquat non commité ou des findings/trouvailles sans arbitrage que le premier message ne mentionne pas, les traiter (ou les proposer) AU PREMIER TOUR ; le signal du hook EST la demande, aucune étape suivante n'est dispensée (texte intégral : [règles](references/regles-detaillees.md) § « 1 bis : règle »).
 
 **D'abord, chercher un playbook.** Si la demande matche les `declencheurs` d'un playbook
 de `.claude/orchestration/playbooks/`, l'instancier plutôt que composer à vide : adapter
@@ -118,9 +118,9 @@ Suivre le plan avec TodoWrite. Règle de mode — *la dépendance de données d�
 
 ### 1 ter. Mode comité ou classique — proposé selon l'action
 
-**Classique** : 1 agent par tâche, défaut, sans annonce (`classique :` et `comité :` forcent le mode). Une preuve rejouable par script est tranchée par le script ; le vérificateur à contexte vierge ne reste que pour ce qu'un script ne rejoue pas. **Comité** (essai borné) : **1 bras + escalade** : un 2e bras seulement si le 1er est sans preuve valide (jamais 2 bras systématiques), consolidation pondérée par la preuve. **La redondance sert à comprendre (diagnostiquer, prouver), jamais à écrire.** Texte intégral : [regles-detaillees](references/regles-detaillees.md) § « 1 ter : définitions ».
+**Classique** : 1 agent par tâche, défaut, sans annonce (`classique :` et `comité :` forcent le mode). Une preuve rejouable par script est tranchée par le script ; le vérificateur à contexte vierge ne reste que pour ce qu'un script ne rejoue pas. **Comité** (essai borné) : **1 bras + escalade** : un 2e bras seulement si le 1er est sans preuve valide (jamais 2 bras systématiques), consolidation pondérée par la preuve. **La redondance sert à comprendre (diagnostiquer, prouver), jamais à écrire.** Texte intégral : [règles](references/regles-detaillees.md) § « 1 ter : définitions ».
 
-**Comité par défaut pour COMPRENDRE** : comité par défaut pour une étape de compréhension (diagnostic, audit, revue, conception, instruction d'un choix), annoncé en une ligne ; `comité :` (ou l'ancien `neuronal :`) ou `classique :` forcent. **Jamais pour ÉCRIRE** (un seul rédacteur) ni pour une action mécanique ou irréversible. Texte intégral et limites mesurées : [regles-detaillees](references/regles-detaillees.md) § « Comité par défaut ».
+**Comité par défaut pour COMPRENDRE** : comité par défaut pour une étape de compréhension (diagnostic, audit, revue, conception, instruction d'un choix), annoncé en une ligne ; `comité :` (ou l'ancien `neuronal :`) ou `classique :` forcent. **Jamais pour ÉCRIRE** (un seul rédacteur) ni pour une action mécanique ou irréversible. Texte intégral et limites mesurées : [règles](references/regles-detaillees.md) § « Comité par défaut ».
 
 Étape 1 : proposer le mode (une ligne + raison) ; un run comité n'est jamais `forme_tache: decomposable` ; [modes](references/modes.md) § « Proposition du mode ».
 
@@ -222,5 +222,5 @@ l'utilisateur : l'orchestrateur peut **proposer** une bascule (`/model`), jamais
 | Sonnet | Défaut de tout sous-agent : fan-out mécanique (recherches, extraction, inventaires), exploration de code, implémentation standard, revue T1 | 4 × Explore sur des questions factuelles ; general-purpose sur une feature bornée |
 | Opus / Fable | Structurant : architecture, plan complexe, revue adversariale, trois voix de revue T2 (porteur `bmad-revue`, model opus à l'appel), arbitrage | Plan, revue de conception |
 
-Haiku n'est plus routé (2026-10-03, agents maison : Sonnet low le 2026-12-09). Décision n°6, table modèle × effort, `effort` passé à
+Haiku n'est plus routé. Décision n°6, table modèle × effort, `effort` passé à
 l'appel Agent : [détail](references/regles-detaillees.md) § « Routage modèle × effort ».

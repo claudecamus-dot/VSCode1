@@ -5,6 +5,9 @@ Criteria, revalidation and journal: see ``_faucheur_orphelins.py``. Bounded to
 never has to kill this hook -- killing it would itself leave orphans). Fail-open:
 any error, a missing helper or the bound is silent with exit 0. Prints one line
 only when something was stopped; point_du_jour keeps the alert for the rest.
+Posture (decision U4 b): in a target it only journals the candidates ("dry-run") until the
+user creates ``supervision/faucheur_valide.json`` holding ``{"valide": true}`` and a week has passed; see
+``_faucheur_orphelins.appliquer_autorise``. The hub stops as before.
 """
 from __future__ import annotations
 

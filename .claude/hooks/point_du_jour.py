@@ -1405,6 +1405,10 @@ def ligne_revue_fonctionnement(chemin=None, maintenant=None):
 AGENTS_DIR = os.path.join(RACINE, ".claude", "agents")
 CADENCE_AGENTS_JOURS = 30
 CADENCE_AGENTS_NOMMES_MAX = 3
+# On-demand auditors (invoked only when the user asks) are dormant by design: a 30-day silence
+# is not a defect for them (diagnostic of 2026-12-16: 3 dormant of 8, none dead). Longer
+# threshold per agent; a name absent from .claude/agents is simply ignored.
+CADENCE_AGENTS_JOURS_PAR_AGENT = {"agent-securite": 90, "bmad-test": 90, "utilisateur-produit": 90}
 MARQUEUR_AGENTS_SANS_CONSTAT = "sans constat depuis plus de"  # also named by the capped notice
 _DIAG_DU_RUN = None  # diagnostic.json of the current main() run: read once, shared
 
@@ -1471,16 +1475,45 @@ def _derniers_vus(diag, agents, wd, aujourdhui):
     return dernier
 
 
+def _seuil_valide(seuil):
+    """True for a usable `seuil`: a finite number of days, zero or more. A bool is not one
+    (`True` would silently mean 1 day), nor is a text, a list, None, NaN, infinity or an int
+    beyond the float range (math.isfinite raises OverflowError on it)."""
+    if not isinstance(seuil, (int, float)) or isinstance(seuil, bool):
+        return False
+    try:
+        return math.isfinite(seuil) and seuil >= 0
+    except OverflowError:
+        return False
+
+
+def _jours(valeur):
+    """A threshold as the line shows it: `90`, never `90.0`; `45.5` stays `45.5`."""
+    return str(int(valeur)) if float(valeur).is_integer() else str(valeur)
+
+
+def seuil_agent(agent, seuil=CADENCE_AGENTS_JOURS):
+    """Days of silence tolerated for `agent` (story 33.3): the GREATER of `seuil` and of the
+    per-agent table value. The table only raises the bar (an on-demand auditor is dormant by
+    design), so an explicit `seuil` above it wins and one below it never lowers it. An
+    unusable `seuil` (see `_seuil_valide`) is the default, CADENCE_AGENTS_JOURS: a hook never
+    raises on a bad argument. Single source of the threshold for the test and the line."""
+    base = seuil if _seuil_valide(seuil) else CADENCE_AGENTS_JOURS
+    return max(CADENCE_AGENTS_JOURS_PAR_AGENT.get(agent, base), base)
+
+
 def agents_sans_constat(diag, agents, wd, aujourdhui=None, seuil=CADENCE_AGENTS_JOURS):
     """[(agent, days or None)] of the sub-agents whose last finding (`vu_le`) or measured
     « rien a signaler » pass (`passes_par_cible`, written by write_diagnostic.py) is MORE
-    than `seuil` days old, or that were never aimed at (None). Never aimed at first, then
-    the oldest. The last-seen dates come from `_derniers_vus` (a future date counts for
-    nothing)."""
+    than their threshold (`seuil_agent`) days old, or that were never aimed at (None). Never
+    aimed at first, then the oldest. The last-seen dates come from `_derniers_vus` (a future
+    date counts for nothing)."""
     aujourdhui = aujourdhui or dt.date.today()
     dernier = _derniers_vus(diag, agents, wd, aujourdhui)
     retards = []
+    seuil_defaut = seuil
     for agent in agents:
+        seuil = seuil_agent(agent, seuil_defaut)
         jour = dernier.get(agent)
         age = None if jour is None else (aujourdhui - jour).days
         if age is None:
@@ -1512,13 +1545,16 @@ def ligne_agents_sans_constat(diag=None, dossier=None, aujourdhui=None):
         return _ascii(f"cadence agents : mesure impossible ({exc})")
     if not retards:
         return None
-    noms = [f"{a} jamais vise" if j is None else f"{a} sans constat depuis {j} j"
+    # Story 33.3: each dated name states ITS threshold (the table makes it differ per agent);
+    # a never-aimed agent has no age, so no threshold to state.
+    noms = [f"{a} jamais vise" if j is None
+            else f"{a} sans constat depuis {j} j (seuil {_jours(seuil_agent(a))} j)"
             for a, j in retards[:CADENCE_AGENTS_NOMMES_MAX]]
     reste = len(retards) - CADENCE_AGENTS_NOMMES_MAX
     autres = f" (+{reste} autre(s))" if reste > 0 else ""
     return _ascii(
         f"cadence agents : {len(retards)} sous-agent(s) du hub {MARQUEUR_AGENTS_SANS_CONSTAT}"
-        f" {CADENCE_AGENTS_JOURS} j : {', '.join(noms)}{autres} -- passage agent-supervisor"
+        f" leur seuil propre : {', '.join(noms)}{autres} -- passage agent-supervisor"
         " par agent, facture : a proposer avec son cout, jamais lance d'office")
 
 

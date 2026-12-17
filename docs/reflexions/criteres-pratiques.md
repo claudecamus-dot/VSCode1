@@ -214,6 +214,93 @@ pour les seuls 59 lots non lents, hors fichiers lents (`test_entretien_poste.py`
 34 s dans les journaux de flux). `diff-cover` n'est pas installé sur le poste (revérifié le 2026-12-13 par
 `py -c "import diff_cover"` → `ModuleNotFoundError`). Rien n'est ajouté ici : ni dépendance, ni étape de workflow.
 
+**Trois mesures restées partielles, prises sur poste calme le 2026-12-17 (story 36.5, main @ `fe408b6b`, 12 cœurs logiques).**
+Détail, sorties et commandes : `C:/tmp/s-365/rapport.md`. Charge relevée juste avant chaque lancement par
+`Get-CimInstance Win32_Processor` (`LoadPercentage`) et `Win32_PerfFormattedData_PerfOS_Processor` (`_Total`,
+`PercentProcessorTime`) : 0 % et 8 à 20 % pour les lancements de l'indexeur (sous 80 %). Aucun autre pytest actif du hub, hormis un
+pytest du lot s-348 resté inactif (0 s de CPU, `tests/test_statuts_depuis_fusions.py`), le serveur du wiki (`:8765`) et des
+serveurs d'autres projets (leur charge est comprise dans les relevés ci-dessus).
+
+**1. Indexeur `scripts/rag_index.py` contre sa borne de 30 s (AC36.5.1, suite de la 31.4).**
+La borne est `DELAI_DEFAUT_S = 30` (`scripts/rag_index.py:75`), défaut du CLI : un CHOIX (« environ 10 fois » la
+construction complète de 2,9 s mesurée le 2026-12-14), pas une borne mesurée. Le bloc de la 31.4
+(`stories/epic-31.md`) écrit encore « défaut 120 s », périmé depuis le commit `a8b30ae4` (120 s → 30 s) ; la borne de 120 s
+(`RAG_DELAI_MAX_S`, `scripts/scan_projets.py:8157`) est celle de l'enfant du scan et n'a pas changé. La commande de
+l'indexeur seul n'est pas dans le bloc 31.4 (son AC31.4.1 chronomètre le scan entier, `Measure-Command { py
+scripts/scan_projets.py }`, écart sous +5 s) mais dans le docstring de `rag_index.py` : `Measure-Command py
+scripts/rag_index.py --reconstruire --delai 0`, reprise ici. Passes A B A B A B (3 par variante, une construction d'amorçage
+non comptée), PowerShell `Measure-Command`, corpus = le checkout principal du hub (293 fichiers md, 840 lignes de
+`runs.jsonl`, 1 505 entrées de registres, 5 491 commits), index jetable `C:/tmp/s-365/idx/index.db` hors dépôt. A = passe
+incrémentale (`py scripts/rag_index.py --racine <hub> --index <index>`, borne par défaut 30 s) ; B = reconstruction complète
+(`… --reconstruire --delai 0`).
+
+| Passe | Variante | Charge au lancement (`LoadPercentage` / `PercentProcessorTime`) | Mur (`Measure-Command`) | Durée affichée par l'indexeur |
+| --- | --- | --- | --- | --- |
+| amorçage (non comptée) | complète | 0 % / 16 % | 1,993 s | 1,29 s |
+| 1 | A | 0 % / 8 % | 0,715 s | 0,06 s |
+| 2 | B | 0 % / 11 % | 2,532 s | 1,87 s |
+| 3 | A | 0 % / 20 % | 0,932 s | 0,07 s |
+| 4 | B | 0 % / 17 % | 2,140 s | 1,47 s |
+| 5 | A | 0 % / 18 % | 0,744 s | 0,08 s |
+| 6 | B | 0 % / 11 % | 2,280 s | 1,65 s |
+
+**Médianes : A 0,744 s au mur (0,07 s affichés) ; B 2,280 s au mur (1,65 s affichés).** Contre 30 s : B, médiane 2,28 s, est
+à 7,6 % de la borne (marge d'un facteur 13), sa pire passe 2,53 s à 8,4 % ; A, médiane 0,744 s, à 2,5 %. Les passes A n'ont
+rien réindexé (`md=0 runs=0 registres=0 commits=0` à chaque passe) : elles mesurent le plancher d'une passe sans changement ;
+B, qui reconstruit tout, en est le plafond. Les 2,9 s et 1,1 s du docstring (2026-12-14) sont du même ordre. **Ce que cette
+mesure ne ferme pas** : l'AC31.4.1 (écart de durée du SCAN avant/après l'étape d'index, sous +5 s) reste non mesuré ; le
+scan n'a pas été lancé (il écrit les fichiers générés du hub depuis le checkout principal, et n'écrit rien depuis un
+worktree lié, étape d'index comprise).
+
+**2. Lancements de processus de trois suites avant/après la 24.9 (AC36.5.2).**
+Compteur `GATE_COMPTE_SPAWN` (`tests/conftest.py:1013`, story 22.16) : chaque `subprocess.Popen` créé pendant un test,
+installation et démontage compris, compte pour son fichier ; les fichiers `spawns-<pid>.json` sont sommés par fichier de
+test. Commande, un lancement par suite et par arbre : `GATE_COMPTE_SPAWN=C:/tmp/s-365/spawn/<arbre>-<suite> py
+scripts/rejouer_suites.py <lot> --racine C:/tmp/s-365/rej/<arbre> -j 1 --delai 3000 tests/<suite>.py` (`-j 1` omis dans les
+deux arbres anciens : leur `rejouer_suites.py` n'a pas cette option). « Avant » = `7b3e9b54`, parent de `245e923c` (commit de
+la 24.9, trouvé par `git log --grep "24\.9"` : `Refs: story 24.9`), worktree détaché ; « après » = `245e923c`, worktree
+détaché : ces deux arbres ne diffèrent que par ce commit. Contre-épreuve sur le HEAD du jour : HEAD sans le diff de
+`245e923c` sur ces trois suites (`git apply -R`, worktree détaché) contre HEAD. Les 12 lancements sont verts ; le compte est
+reproductible : `test_gate_ci_off_base_verte` relancé une seconde fois sur les deux arbres anciens donne de nouveau 954 et 955.
+
+| Suite | avant `7b3e9b54` | après `245e923c` | Gain au commit | HEAD sans le diff | HEAD | Gain au HEAD |
+| --- | --- | --- | --- | --- | --- | --- |
+| `test_cloture_demontage` | 559 lancements (35 `git init`) | 373 (4 `git init`) | **−186 (−33,3 %)** | 660 (36) | 450 (1) | **−210 (−31,8 %)** |
+| `test_gate_ci_off_base_verte` | 954 (4) | 955 (4) | **aucun gain** (+1 `git rev-parse`) | 951 (1) | 952 (1) | **aucun gain** (+1) |
+| `test_actions_gravitationnelles` | 1 450 (4) | 1 450 (4) | **aucun gain** (0) | 1 455 (1) | 1 455 (1) | **aucun gain** (0) |
+
+Seule `test_cloture_demontage` gagne : ses dépôts passent de la construction par test à la copie du gabarit de session. Les deux
+autres étaient déjà en gabarit avant `245e923c` (`ec6f009c`, `01574785`, 2026-11-23) : le diff n'y change que `copytree` →
+`dg.copier`, ce que le compteur confirme (0 lancement retiré ; le +1 de `test_gate_ci_off_base_verte` est un `rev-parse` de plus).
+Les durées des 12 lancements ne sont pas retenues comme gain de temps : jusqu'à 6 pytest tournaient en même temps ; seul le
+nombre de lancements, indépendant de la charge, est une mesure ici. Les cinq suites de la 24.9 sont maintenant toutes mesurées
+(`test_cloture_lot` et `test_porte_push` l'étaient le 2026-12-13).
+
+**3. Couverture en un bloc (AC36.5.3) : non remesurée, deux rouges subsistent.**
+Les 12 échecs non lents de la mesure du 2026-12-13 (59 lots `-m "not slow"`, `C:/tmp/cov/stream0.log`, `stream1.log` et
+`out.lot07/16/21/36/42/46/52/53.txt`, non versionnés) tiennent en 8 fichiers ; chacun a été rejoué seul sur main @ `fe408b6b`
+par `py scripts/rejouer_suites.py <lot> --racine C:/tmp/s-365/rej/cov -j 1 --delai 600 tests/<fichier>.py` :
+
+| Fichier (échecs de la mesure) | Aujourd'hui | Cause connue |
+| --- | --- | --- |
+| `test_check_flotte.py` (1) | **ROUGE** : 1 échoué, 31 passés, 87,44 s | `TestSocleAJourNEstPasUneDerive::test_la_skill_propagee_est_reconnue_a_jour_partout` : `agent-orchestrator/SKILL.md` en dérive chez 9 cibles de la flotte (176 lignes au hub, 217 chez `VSCode`) ; état réel, propagation à arbitrer |
+| `test_presentation_dispositif.py` (1) | **ROUGE** : 1 échoué, 46 passés, 16,63 s | `test_architecture_slide_is_in_deck_with_counts_read_from_disk` : le deck committé (`dispositif-agentic-2026-12-16.pptx`) dit `+ 9 hors périmètre`, le disque en compte 8 (`architecture_dispositif.lire()` : 7 de pilotage, 39 BMAD, 8 hors périmètre) ; déjà dans la référence de la porte (`main@79ce26a065`), vert isolé le 2026-12-13 |
+| `test_entretien_poste_fenetre_p1130.py` (5) | vert : 46 passés, 13,38 s | corrigé par `afbeb42e` (fusionné) |
+| `test_git_direct_hooks.py` (1) | vert : 6 passés, 1,57 s | corrigé par `873f8f89` (fusionné) |
+| `test_mypy_baseline.py` (1) | vert : 6 passés, 26,77 s | corrigé par `a696dc6c` (fusionné) |
+| `test_regles_debit.py` (1) | vert : 7 passés, 0,57 s | corrigé par `af761b5a` (fusionné) |
+| `test_serve_wiki_regeneration.py` (1) | vert : 12 passés, 24,05 s | artefact de charge (déjà vert isolé le 2026-12-13) |
+| `test_skills_en_sommeil_s_sommeil.py` (1) | vert : 7 passés, 1,37 s | vert dans un worktree propre ; le rouge du 2026-12-13 venait de dossiers `__pycache__` du checkout vivant, non rejoué ici |
+
+Sur 12 échecs, 10 sont fermés et 2 restent rouges et nommés, non corrigés ici (story de mesure, T0). La commande du CLAUDE.md du
+hub, `py -m pytest tests/ -q --cov=scripts --cov=.claude/dispositif/canon`, n'a donc PAS été lancée : elle exige une suite sans rouge
+ouvert, et une couverture calculée sur une suite rouge compte quand même les lignes des tests qui échouent (réserve 3 du
+2026-12-13). Le poste, lui, était calme : ce n'est pas la raison. Aucun chiffre de couverture n'est écrit ici : le dernier chiffre mesuré
+reste la mesure PARTIELLE du 2026-12-13 (89,30 %) et les réserves 1 à 8 ci-dessus tiennent (en particulier la 8 : l'AC24.4.1
+n'est pas tenu à la lettre). La story 36.4 nomme en outre, pour la même date, trois rouges réels hors de ces 12
+(`test_hygiene_machine_kit_32_5.py`, `test_lint_tests_hermetiques_s_lintests.py::test_tree_no_new_wall_clock_duration_assertion`,
+et le `test_check_flotte` ci-dessus) : ils n'ont pas été rejoués ici. À reprendre quand les deux rouges ci-dessus sont fermés.
+
 **Écarts à outiller** : part unitaire/intégration/e2e (forme de la pyramide), couverture
 du chemin critique identifié par projet, tendance de couverture (snapshots).
 
