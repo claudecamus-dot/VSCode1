@@ -4,7 +4,7 @@
 # | garder : la signaler au hub, qui corrige le canon et re-synchronise.
 # | (Depuis le hub : « py .claude/dispositif/sync_dispositif.py » — ce script
 # |  n'est pas déployé, il n'existe pas dans ce dépôt.)
-# | Provenance canon : 96f000e8 du 2026-12-17 — permet, au prochain sync, de dire si
+# | Provenance canon : 3ddb11fe du 2026-12-21 — permet, au prochain sync, de dire si
 # | une différence vient d'une édition locale ou d'une avance du canon (voir
 # | `determiner_cause` dans sync_dispositif.py au hub).
 # +---------------------------------------------------------------------------
@@ -77,7 +77,7 @@ sans `tokens` (ni fourni ni joint) s'ecrit `tokens: null` + `cout_couverture`
 inconnu, avec avertissement (jamais refuse, promesse 19.1). Champs optionnels comptes par le
 scan : `deja_livre_etape0` (booleen) et `cout_revue_tokens` (entier >= 0 ou
 "non mesuré"). Les merges jamais journalises se rattrapent par
-`--rattrapage --depuis AAAA-MM-JJ [--ref main] [--depot .]` : une ligne
+`--rattrapage --depuis AAAA-MM-JJ [--ref main] [--depot .] [--dry-run]` : une ligne
 `rattrapage: true` + `merge_sha` par merge absent, sans tokens (jamais inventes).
 Story 28.60 : `--solde` accepte un run dont `tokens` vaut EXACTEMENT "non mesuré" (ligne
 de fusion de livrer_lot quand la mesure manque) et le reecrit tel quel, jamais 0 ni une
@@ -3146,6 +3146,21 @@ def _fin_de_ligne_manquante(chemin) -> str:
         return ""
 
 
+DRY_RUN_FLAG = "--dry-run"
+APERCU_DRY_RUN = 5   # lines shown by `--rattrapage --dry-run` (the count is always complete)
+
+
+def _lignes_rattrapage_triees(sortie, traces):
+    """The lines `--rattrapage` would append, in the order it appends them (real run and
+    `--dry-run` share it: the preview cannot drift from the write)."""
+    lignes = lignes_rattrapage(sortie, _shas_journalises(), traces)
+    # Tie on `ts` (merges of the same second, CI run 46969399627): history order,
+    # i.e. the reversed `--topo-order` output, where no merge precedes a descendant.
+    rang = {r["merge_sha"]: i for i, r in enumerate(reversed(lignes))}
+    lignes.sort(key=lambda r: (r["ts"], rang[r["merge_sha"]]))
+    return lignes
+
+
 def _options_rattrapage(argv):
     """(opts, refus): the options of `--rattrapage`, checked in the order the command always
     checked them (unknown or valueless argument, --depuis format, --ref not an option,
@@ -3173,8 +3188,15 @@ def rattraper(argv) -> int:
     """`--rattrapage --depuis AAAA-MM-JJ [--ref main] [--depot CHEMIN]` : ajoute au journal
     une ligne `rattrapage: true` par merge absent, hors merges « main into lot »
     (`_sans_fantomes`). Idempotent (cle : merge_sha). Un lot livre sans commit de merge
-    (fast-forward, squash) n'est pas vu : la commande ne lit que les merges."""
+    (fast-forward, squash) n'est pas vu : la commande ne lit que les merges.
+
+    `--dry-run` (plan vague 2, item 10 ; rapport 10 : 141 merges sans run, aucun moyen de
+    voir ce que la commande allait ecrire) : memes refus, memes calculs, puis LISTE le
+    nombre et les premieres lignes qui seraient ajoutees et n'ecrit RIEN (ni journal, ni
+    verrou `.lock` : le journal n'est que LU). Sans `--dry-run`, comportement inchange."""
     import subprocess
+    dry_run = DRY_RUN_FLAG in argv
+    argv = [a for a in argv if a != DRY_RUN_FLAG]
     opts, refus = _options_rattrapage(argv)
     if refus is not None:
         print(refus)
@@ -3202,13 +3224,18 @@ def rattraper(argv) -> int:
         print(f"log_run --rattrapage REFUS : {avis_traces}")
         return 1
     avis = f"{avis} ; {avis_traces}"
+    if dry_run:   # read-only: no lock, no append, the journal is only read
+        lignes = _lignes_rattrapage_triees(sortie, traces)
+        print(f"log_run --rattrapage --dry-run : {len(lignes)} ligne(s) seraient ajoutee(s), "
+              f"RIEN n'est ecrit (commande : {' '.join(cmd)}) ; {avis}")
+        for r in lignes[:APERCU_DRY_RUN]:
+            print("  " + json.dumps(r, ensure_ascii=False)[:240])
+        if len(lignes) > APERCU_DRY_RUN:
+            print(f"  ... et {len(lignes) - APERCU_DRY_RUN} autre(s) ligne(s)")
+        return 0
     try:
         with _Verrou(RUNS_PATH):   # lecture des shas + ajout sous le meme verrou que --verdict
-            lignes = lignes_rattrapage(sortie, _shas_journalises(), traces)
-            # Tie on `ts` (merges of the same second, CI run 46969399627): history order,
-            # i.e. the reversed `--topo-order` output, where no merge precedes a descendant.
-            rang = {r["merge_sha"]: i for i, r in enumerate(reversed(lignes))}
-            lignes.sort(key=lambda r: (r["ts"], rang[r["merge_sha"]]))
+            lignes = _lignes_rattrapage_triees(sortie, traces)
             # P2-2: no line to add = the journal is left as it was, even unterminated
             prefixe = _fin_de_ligne_manquante(RUNS_PATH) if lignes else ""
             with open(RUNS_PATH, "a", encoding="utf-8") as fh:
